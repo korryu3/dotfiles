@@ -7,6 +7,9 @@
     "CLAUDE_CODE_PLUGIN_DIRS": "~/.claude/mods/usage-band"
   },
   "permissions": {
+    "additionalDirectories": [
+      "~/.claude/context"
+    ],
     "allow": [
       "Bash(mkdir -p ~/.claude/context/**)",
       "Bash(~/.claude/scripts/project-id.sh)",
@@ -81,6 +84,10 @@
           {
             "type": "command",
             "command": "~/.claude/hooks/check-memory-hygiene.sh"
+          },
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/check-active-tasks.py"
           },
           {
             "type": "command",
