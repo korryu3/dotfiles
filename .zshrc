@@ -86,3 +86,5 @@ bindkey '^H' fzf-select-history
 # マシン固有設定
 [[ -f ~/.zshrc.local ]] && source ~/.zshrc.local
 
+# Vite+ （補完の登録はcompinitの後でないと効かないため、.zshenvとは別にここでも読む）
+[[ -f "$HOME/.config/vite-plus/env" ]] && . "$HOME/.config/vite-plus/env"

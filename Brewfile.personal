@@ -1,6 +1,8 @@
 tap "gcenx/wine"
+tap "voidzero-dev/vite-plus", "https://github.com/voidzero-dev/vite-plus"
 brew "flyctl"
 brew "mas"
+brew "voidzero-dev/vite-plus/vp"
 brew "winetricks"
 cask "bitwarden"
 cask "codex"
