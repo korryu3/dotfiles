@@ -13,6 +13,7 @@
         "~/ghq/github.com/korryu3/dotfiles",
         "/private/tmp",
         "~/.cache",
+        "~/Library/Caches/ms-playwright",
         "~/.yarn",
         "~/.volta",
         "~/.local/share",
