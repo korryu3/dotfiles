@@ -1,0 +1,1 @@
+{ "name": "compact-at-break", "version": "0.1.0", "description": "Pause safelyの区切りでcompactionし、再開メモから自動で再開する" }
