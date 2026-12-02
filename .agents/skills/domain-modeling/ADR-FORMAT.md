@@ -18,9 +18,22 @@ That's it. An ADR can be a single paragraph. The value is in recording *that* a 
 
 Only include these when they add genuine value. Most ADRs won't need them.
 
-- **Status** frontmatter (`proposed | accepted | deprecated | superseded by ADR-NNNN`): useful when decisions are revisited
 - **Considered Options**: only when the rejected alternatives are worth remembering
 - **Consequences**: only when non-obvious downstream effects need to be called out
+
+## When a decision changes
+
+The code says _what_ the app does, and stays the source of truth for it. An ADR adds _why_. When the code moves on from an ADR, write a new ADR for the new decision, and list the old approach in its Considered Options ("we did this, and dropped it, because...").
+
+Keep the old ADR: the ADR directory is not under git, so a deleted ADR is gone for good. Instead, mark it at the top so a future agent reading it doesn't act on it:
+
+```md
+Status: superseded by ADR-NNNN
+
+> Note for future agents: Don't rely on {the parts of this ADR that no longer hold}. See ADR-NNNN for the current decision.
+```
+
+Name the specific parts that no longer hold. If some of the old ADR still holds, say so too.
 
 ## Numbering
 
