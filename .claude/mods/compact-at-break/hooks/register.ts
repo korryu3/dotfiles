@@ -1,7 +1,9 @@
 import type { EngineInterface, Register } from 'claude-code'
 
-// 文脈の使用量がこれを超えたら、次の区切りでPause safelyするようモデルに伝える
-const NUDGE_PERCENT = 60
+// 自動compactionは窓と400Kの小さい方の近くで動く（/autocompactの既定）。
+// その75%を超えたら、次の区切りでPause safelyするようモデルに伝える
+const AUTO_COMPACT_TOKENS = 400_000
+const NUDGE_RATIO = 0.75
 const TOOL = 'request_compact'
 
 const KEEP = [
@@ -18,9 +20,10 @@ const st: { pendingMemo?: string; isNudged: boolean } = { isNudged: false }
 async function maybeNudge($: EngineInterface) {
   if (st.pendingMemo !== undefined) return
   const { context } = await $.session.usage()
+  const nudgeAt = Math.min(context.window, AUTO_COMPACT_TOKENS) * NUDGE_RATIO
   // 閾値を下回ったら（どの理由のcompactionのあとでも）知らせる周期をやり直す。
   // session.compactのhookは前段のpluginに飛ばされることがあるので使わない
-  if ((context.percent ?? 0) < NUDGE_PERCENT) {
+  if ((context.tokens ?? 0) < nudgeAt) {
     st.isNudged = false
     return
   }
@@ -33,7 +36,7 @@ async function maybeNudge($: EngineInterface) {
         {
           type: 'text',
           text:
-            `文脈の使用量が${context.percent}%に達した。次の区切り（作業の単位が終わったところ）で、` +
+            `文脈の使用量が${Math.round((context.tokens ?? 0) / 1000)}Kトークンに達し、自動compactionが近い。次の区切り（作業の単位が終わったところ）で、` +
             `poteto-modeのPause safelyをして再開メモを~/.claude/context/<PROJECT_ID>/notes/に書き、` +
             `mcp__compact-at-break__${TOOL}をそのパスで呼んでターンを終えること。区切りの途中で止めないこと。`,
         },

@@ -44,24 +44,25 @@ test('再開メモが無ければ断る', async ($, on) => {
   expect(ran.deny).toContain('見つからない')
 })
 
-test('60%を超えたら一度だけ知らせる', async ($, on) => {
-  let percent = 50
-  on('session.usage', () => ({ value: { startedAt: 0, context: { window: 100, tokens: percent, percent }, rateLimits: [] } as never }))
+test('自動compactionの手前で一度だけ知らせる', async ($, on) => {
+  // 1Mの窓では、400Kの75%＝300Kで知らせる
+  let tokens = 290_000
+  on('session.usage', () => ({ value: { startedAt: 0, context: { window: 1_000_000, tokens }, rateLimits: [] } as never }))
   on('tool.call', () => ({ result: {} }))
   const session = mock.session(on)
 
   await $.tool.call({ tool: 'Bash', command: 'ls' })
   expect(session.appended().length).toBe(0)
 
-  percent = 61
+  tokens = 310_000
   await $.tool.call({ tool: 'Bash', command: 'ls' })
   await $.tool.call({ tool: 'Bash', command: 'ls' })
   expect(session.appended().length).toBe(1)
 
   // compactionで下がったら、次に超えたときにもう一度知らせる
-  percent = 20
+  tokens = 50_000
   await $.tool.call({ tool: 'Bash', command: 'ls' })
-  percent = 65
+  tokens = 320_000
   await $.tool.call({ tool: 'Bash', command: 'ls' })
   expect(session.appended().length).toBe(2)
 })
