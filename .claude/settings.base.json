@@ -15,11 +15,7 @@
       "Bash(~/.claude/scripts/project-id.sh)",
       "Read(~/.claude/context/**)",
       "Edit(~/.claude/context/**)",
-      "Skill(resuming-session)",
-      "Skill(saving-session)",
-      "Skill(tdd)",
-      "Skill(nvim-sensei)",
-      "Skill(reviewing-code)"
+      "Skill(nvim-sensei)"
     ],
     "deny": [
       "Read(//**/secrets/**)",
@@ -28,9 +24,8 @@
       "Read(//**/*.env*)",
       "Read(//**/*id_rsa*)",
       "Read(//**/*id_ed25519*)",
-      "Read(//**/*.key*)",
+      "Read(//**/*.key)",
       "Read(//**/*.pem*)",
-      "Read(//**/*.crt*)",
       "Read(//**/*.p12*)",
       "Read(//**/*.pfx*)",
       "Read(//**/*.jks*)",
@@ -49,17 +44,10 @@
       "Edit(//**/.claude/settings.json)",
       "Edit(//**/.claude/settings.base.json)",
       "Edit(//**/.claude/settings.local.json)",
-      "Bash(find * -delete*)",
-      "Bash(find * -exec rm*)",
-      "Bash(git branch -D *)",
-      "Bash(git clean *)",
       "Bash(git push --force *)",
       "Bash(git push -f *)",
-      "Bash(rm *)",
-      "Bash(rmdir *)",
       "Bash(terraform apply *)",
       "Bash(terraform destroy *)",
-      "Bash(xargs rm *)",
       "Bash(chmod 777 *)",
       "Bash(chmod -R 777 *)",
       "Bash(chown *)",
@@ -70,10 +58,22 @@
       "Bash(zsh -c *)",
       "Bash(curl * | bash*)",
       "Bash(curl * | sh*)",
-      "Bash(brew install *)",
       "Bash(git config *)"
     ],
-    "ask": [],
+    "ask": [
+      "Bash(git worktree prune *)",
+      "Bash(git worktree remove *)",
+      "Bash(git branch -D *)",
+      "Bash(git clean *)",
+      "Bash(git stash drop *)",
+      "Bash(git stash clear *)",
+      "Bash(xargs rm *)",
+      "Bash(find * -delete*)",
+      "Bash(find * -exec rm*)",
+      "Bash(brew install *)",
+      "mcp__plugin_slack_slack__slack_send_message",
+      "mcp__plugin_slack_slack__slack_schedule_message"
+    ],
     "defaultMode": "auto"
   },
   "model": "opus",
@@ -84,10 +84,6 @@
           {
             "type": "command",
             "command": "~/.claude/hooks/check-memory-hygiene.sh"
-          },
-          {
-            "type": "command",
-            "command": "~/.claude/hooks/check-active-tasks.py"
           },
           {
             "type": "command",
@@ -234,7 +230,15 @@
   "agentPushNotifEnabled": true,
   "skipAutoPermissionPrompt": true,
   "skillOverrides": {
-    "drawio": "off"
+    "drawio": "off",
+    "tdd": "off",
+    "diagnosing-bugs": "off",
+    "reviewing-code": "off",
+    "reviewing-critical": "off",
+    "creating-pr": "off",
+    "saving-session": "off",
+    "resuming-session": "off",
+    "posting-pr-review": "off"
   },
   "advisorModel": "fable",
   "switchModelsOnFlag": false,

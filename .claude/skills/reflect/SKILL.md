@@ -8,7 +8,7 @@ allowed-tools: Agent, Read, Write, Bash(mkdir:*), Bash(rm:*), Bash(date:*)
 
 1日の終わりに、今日やったこと・気づいたことを振り返る場。収集・蒸留したdaily（事実の記録）と当日のjournalを土台に、今日を一緒に眺めて話す。眺めるうちに何か気づくのは歓迎、何も出なくてもそれでいい。無理に捻り出さない。
 
-**`~/.claude/context/self/`配下はローカル専用。git管理せず、commit・PR・外部出力への引用を一切しない。**
+**`~/.claude/context/self/`配下はローカル専用。リモートに出さず、リポジトリへのcommit・PR・外部出力への引用を一切しない。**
 
 ## 対話
 
