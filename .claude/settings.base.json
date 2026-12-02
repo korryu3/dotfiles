@@ -154,6 +154,25 @@
             "command": "~/.claude/hooks/cleanup-gh-token.sh"
           }
         ]
+      },
+      {
+        "matcher": "Write, Edit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/context-autocommit.py"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/context-autocommit.py"
+          }
+        ]
       }
     ],
     "Notification": [
