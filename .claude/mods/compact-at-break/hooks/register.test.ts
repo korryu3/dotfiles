@@ -45,8 +45,8 @@ test('再開メモが無ければ断る', async ($, on) => {
 })
 
 test('自動compactionの手前で一度だけ知らせる', async ($, on) => {
-  // 1Mの窓では、400Kの85%＝340Kで知らせる
-  let tokens = 330_000
+  // 1Mの窓では、500Kの80%＝400Kで知らせる
+  let tokens = 390_000
   on('session.usage', () => ({ value: { startedAt: 0, context: { window: 1_000_000, tokens }, rateLimits: [] } as never }))
   on('tool.call', () => ({ result: {} }))
   const session = mock.session(on)
@@ -54,7 +54,7 @@ test('自動compactionの手前で一度だけ知らせる', async ($, on) => {
   await $.tool.call({ tool: 'Bash', command: 'ls' })
   expect(session.appended().length).toBe(0)
 
-  tokens = 350_000
+  tokens = 410_000
   await $.tool.call({ tool: 'Bash', command: 'ls' })
   await $.tool.call({ tool: 'Bash', command: 'ls' })
   expect(session.appended().length).toBe(1)
@@ -62,7 +62,7 @@ test('自動compactionの手前で一度だけ知らせる', async ($, on) => {
   // compactionで下がったら、次に超えたときにもう一度知らせる
   tokens = 50_000
   await $.tool.call({ tool: 'Bash', command: 'ls' })
-  tokens = 360_000
+  tokens = 420_000
   await $.tool.call({ tool: 'Bash', command: 'ls' })
   expect(session.appended().length).toBe(2)
 })

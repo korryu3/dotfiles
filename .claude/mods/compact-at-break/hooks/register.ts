@@ -1,9 +1,9 @@
 import type { EngineInterface, Register } from 'claude-code'
 
-// 自動compactionは窓と400Kの小さい方の近くで動く（/autocompactの既定）。
-// その85%を超えたら、次の区切りでPause safelyするようモデルに伝える
-const AUTO_COMPACT_TOKENS = 400_000
-const NUDGE_RATIO = 0.85
+// 自動compactionは窓と500Kの小さい方の近くで動く（/autocompactで500Kにしている）。
+// その80%（1Mの窓なら400K）を超えたら、次の区切りでPause safelyするようモデルに伝える
+const AUTO_COMPACT_TOKENS = 500_000
+const NUDGE_RATIO = 0.8
 const TOOL = 'request_compact'
 
 const KEEP = [
