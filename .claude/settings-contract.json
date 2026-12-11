@@ -20,7 +20,8 @@
     "switchModelsOnFlag",
     "teammateMode",
     "attribution",
-    "idleCompaction"
+    "idleCompaction",
+    "modelSettings"
   ],
   "merged": {
     "env": {
