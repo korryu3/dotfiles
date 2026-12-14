@@ -15,8 +15,8 @@
       "sourceType": "github"
     },
     "domain-modeling": {
-      "commit": "fe3b143d813e0d9f0b22531e4e4c5f239745d643",
-      "computedHash": "ac7f5e4da794edf7939deeef09bce56c3e5d24de32d63c04eea2b8adb8b05880",
+      "commit": "dc4eb4d7e5e8c7a6720fb10d7823984ad11b49bf",
+      "computedHash": "0309daaa3e5520b6a1d9c8496bb20284c478748148910730294311ee5690e364",
       "skillPath": "skills/engineering/domain-modeling/SKILL.md",
       "source": "mattpocock/skills",
       "sourceType": "github"
@@ -29,15 +29,15 @@
       "sourceType": "github"
     },
     "grilling": {
-      "commit": "5863806dd4e15c63174bee4e7515a4256792ecfa",
-      "computedHash": "485451958784497cd4c4dbea13cb5bbb579da58fac0d0e45f3bcb310fab68ac7",
+      "commit": "dc4eb4d7e5e8c7a6720fb10d7823984ad11b49bf",
+      "computedHash": "d5a97de4772ce8bd340be2870235fe94a0c97ec19cfb33f1d9459d59a9dbbd40",
       "skillPath": "skills/productivity/grilling/SKILL.md",
       "source": "mattpocock/skills",
       "sourceType": "github"
     },
     "imozuru": {
-      "commit": "d33a9d8b261293b6051ec74f135f6b726d58b1be",
-      "computedHash": "3c876f736258571a45946444c0a7281afb7f407e78e3d6946107d9ff19d05ffc",
+      "commit": "21740091581f35d6d6e15dfa4c31b7fa84581c59",
+      "computedHash": "60bb8268bd872d3cf00cf1f4b912b8e3481774106fbe0862dde91921c74360fd",
       "skillPath": "skills/imozuru/SKILL.md",
       "source": "MaryCache/imozuru",
       "sourceType": "github"
@@ -57,8 +57,8 @@
       "sourceType": "github"
     },
     "yomiyasu": {
-      "commit": "3979c750b5e1fe9892bd47bb354f0fb51d534ff2",
-      "computedHash": "cbce4c2feb9fe12deea34ed6b9c65c04fc218bff71f4e35b1b6a62a2e80aca1e",
+      "commit": "f0b626fd7f7a4d466e0f6c6abb31dcd282c1164b",
+      "computedHash": "6f545c1c221977e15f6286cb2c229aa80179bdf09b075255af9385960e93cb3a",
       "skillPath": "skills/yomiyasu/SKILL.md",
       "source": "nanaism/yomiyasu",
       "sourceType": "github"

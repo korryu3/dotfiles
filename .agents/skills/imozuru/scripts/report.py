@@ -16,10 +16,11 @@ extracting＝抜き書き。論点ごとに原文をそのまま切り出して�
 extracts.json の形（例はリポジトリの examples/demo/extracts.json）:
     {"title", "question", "stopped",
      "claims": [{"claim", "status": "根拠あり|一部のみ|根拠なし", "note"?,
-                 "quotes": [{"file", "line", "end"?, "text", "ja"?, "mark"?, "context_note"?, "url"?}]}],
+                 "quotes": [{"file", "line", "end"?, "text", "ja"?, "mark"?, "context_note"?, "url"?, "origin"?}]}],
      "disagreements"?: [{"topic", "quotes": [{..., "who"}]}],
      "unreached"?: ["..."]}
 引用の元のページへのリンクは "url" か、無ければ map.md の「原文（sources/）」の表の「元の URL」か取得の記録（fetch-log.jsonl）から付ける。
+二次資料から辿った一次出典は "origin"（http(s) の URL か「不明」）か、無ければ取得の記録の origin から、引用の下に添える。
 """
 
 import fnmatch
@@ -36,6 +37,7 @@ from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import skin  # noqa: E402  見た目（コルク板と象牙の紙）と色は skin.py・palette.py の1か所に置く
+import _core  # noqa: E402  抜き書きの照合・出典の正規化は他のスクリプトと共有する
 
 # 2026-10-21 まで使っていた状態の言葉。前に書いた extracts.json も読めるよう、新しい言葉に読み替える
 OLD_STATUS = {"付いた": "根拠あり", "一部だけ": "一部のみ", "付かなかった": "根拠なし"}
@@ -43,107 +45,44 @@ OLD_STATUS = {"付いた": "根拠あり", "一部だけ": "一部のみ", "付�
 # 前後に見せる行数。抜き書きがどんな流れの中にあったかを、ページの中で開いて確かめられるように。
 CONTEXT_LINES = 6
 
-# 負号として扱う字。PDF は U+2212 を、和文は全角の U+FF0D を、組版された英文は en dash（U+2013）を使うことがある
-MINUS = ("-", "\u2212", "\uff0d", "\u2013")
-# 符号つきの数の始まり。「.」だけでは数にしない（「- .NET 8」の「.NET」を負号の後ろと見なさない）
-SIGNED_NUMBER = re.compile(r"[.．]?\d")
-# 負号の直前にこの字があれば、語の中のハイフンか範囲（COVID-19・18-65・50%–60%・行末で切った「period-」）として扱う。
-# 和文の「気温は－5度」を通さないよう、仮名や漢字は含めない。
-# アクセント付きのラテン文字（é・ü・ñ）・ギリシャ文字・キリル文字は、英数字と同じ語の字として数える
-# （「Covid‑19」と同じく「año-5」の「-」は語の中のハイフンで、負号ではない）。
-# ラテン文字の範囲から乗算記号 ×（U+00D7）と除算記号 ÷（U+00F7）は除く（「2×−5」の「−」は負号）。
-# ベトナム語や大文字のエスツェットを含む拡張ラテン文字（U+1E00〜1EFF）は追加する（「thế-5」の「-」は語の中のハイフン）
-WORD_CHAR = re.compile(r"[A-Za-z0-9０-９Ａ-Ｚａ-ｚ%％°\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f\u1e00-\u1eff\u0370-\u03ff\u0400-\u04ff]")
+# 負号・数の始まり・語の字の定義は _core.py にある（照合の本体がそこに移ったため）。
+# 試験や他の読み手がこの名前で参照するため、別名を残す
+MINUS = _core.MINUS
+SIGNED_NUMBER = _core.SIGNED_NUMBER
+WORD_CHAR = _core.WORD_CHAR
 # 照合に落ちたときの案内。行番号のずれと思って行を直しても通らないので、負号の決まりをここで知らせる
 MINUS_HINT = ("数で始まる抜き書きは、原文でその直前に負号やダッシュ（-・−・－・–）があれば、その記号ごと写す。"
               "数で始まる箇条書きの項目も「- 」ごと写す（負号と見分けられないため）")
 
 
+# 出典の正規化は _core.normalize_origin（arXiv・DOI・URL の別の書き方を同じ文字列にする）
+normalize_origin = _core.normalize_origin
+
+
 def norm(s: str) -> str:
-    """照合用に空白・改行・箇条書きの印をそろえる。文字の意味は変えない。
-    数が続く行頭の「- 」は負号かもしれないため残す（#19）。
-    先頭で NFC にそろえるのは、仏・独・西・韓の原文が é を「e＋結合アクセント」の分解形で持つことがあり、
-    抜き書きの合成形と見た目が同じなのに一致しなくなるため。NFKC にしないのは、全角と半角・
-    上付きの数字などを同じにすると、別の文字の引用まで通してしまうため"""
-    s = unicodedata.normalize("NFC", s)
-    s = re.sub(r"(?m)^\s*(?:\*|-(?!\s*[.．]?\d))\s+", " ", s)
-    return re.sub(r"\s+", " ", s).strip()
+    """照合用に空白・改行・箇条書きの印をそろえる（_core.norm_quote）。"""
+    return _core.norm_quote(s)
 
 
 def verify(src_dir: Path, q: dict) -> tuple[bool, list[str], int, int]:
-    """抜き書きが原文の指定の行（前後2行の余裕つき）にそのまま在るか。前後の文脈も返す。"""
-    relative = Path(q["file"])
-    if relative.is_absolute() or PureWindowsPath(q["file"]).is_absolute() or ".." in relative.parts:
-        return False, [], 0, 0
-    try:
-        root = src_dir.resolve()
-        topic = src_dir.parent.resolve()
-        path = (src_dir / relative).resolve()
-    except (OSError, RuntimeError, ValueError):
-        return False, [], 0, 0
-    if root == topic or not root.is_relative_to(topic):
-        return False, [], 0, 0
-    if not path.is_relative_to(root) or not path.is_file():
-        return False, [], 0, 0
-    # splitlines() はページ区切り（\f）も改行に数え、grep・sed と行番号がずれる。改行だけで数える
-    lines = path.read_text(encoding="utf-8", errors="replace").split("\n")
-    # 0 や負の行・end が line より前の指定は、前後2行の余裕で原文の頭に寄せると通ってしまい、
-    # 指していない行を「照合済み」と見せる（2026-10-20 のレビュー）。原文の中の行だけを受け付ける
-    # end が無いか null なら1行だけ（null は前から通っていたので受け付け続ける）
-    first = q["line"]
-    last = first if q.get("end") is None else q["end"]
-    if not all(type(n) is int for n in (first, last)) or not 1 <= first <= last <= len(lines):
-        return False, [], 0, 0
-    start = max(1, first - 2)
-    end = min(len(lines), last + 2)
-    # ここから先は、検査を通った first・last だけを使う
-    # スペースでつないでから整えると、行頭の印は1行目のものしか消えない。2行目より後の「- 」が残り、
-    # 箇条書きにまたがる抜き書きが落ちた（penpenguin の記事・2026-10-17）。
-    # Markdown の原文に限り、行ごとに印を消した形でも照らす。Markdown の行頭の「- 」はリストの印で、
-    # HTML から起こした .md は段落が1行にまとまる。従来の形を残すのは、印ごと写した前からの抜き書きを落とさないため。
-    # 行頭の「- 」は負号のことがあり、消すと「- 5 mg」を「5 mg」と写した抜き書きまで通る（2026-10-26 のレビュー）。
-    # 拡張子では見分けられない。fetch.py は text/plain も .md で保存し、「- 5 mg」は Markdown としても
-    # 負号か印か決まらない（#19）。そこで norm() は数字の前の「- 」を消さず、_in_order() は負号の直後から
-    # 始まる抜き書きを通さない。数字で始まる項目は「- 」ごと写さないと照合できないが、符号を落とすよりよい
-    window = lines[start - 1:end]
-    regions = [norm(" ".join(window))]
-    if path.suffix.lower() == ".md":
-        regions.append(norm("\n".join(window)))
-    # 2段組の PDF は左右の段が1行に混ざり、何行かにまたがる文はそのままでは照合できない
-    # （Yoshida 2008 で起きた）。抜き書きを「…」で区切れば、区切りごとに順に照らす。
-    # 区切りはページにも「…」として残るので、省いたことが読む人に見える。
-    pieces = [norm(p) for p in q["text"].split("…") if norm(p)]
-    ok = bool(pieces) and any(_in_order(pieces, region) for region in regions)
-    c0 = max(1, q["line"] - CONTEXT_LINES)
-    c1 = min(len(lines), last + CONTEXT_LINES)
-    return ok, lines[c0 - 1:c1], c0, c1
+    """抜き書きが原文の指定の行（前後2行の余裕つき）にそのまま在るか。前後の文脈も返す。
+
+    照合の本体は _core.verify_quote_file。ここでは前後の行数を CONTEXT_LINES にして、
+    従来の4つ組（成否・前後の行・先頭の行番号・末尾の行番号）に戻す。
+    ページに見せる照合のため、「…」の省略の長さは制限しない（strict_omission=False）。
+    """
+    check = _core.verify_quote_file(src_dir, q, context_lines=CONTEXT_LINES, strict_omission=False)
+    return check.ok, check.context, check.c0, check.c1
 
 
 def _in_order(pieces: list[str], region: str) -> bool:
-    """区切りがどれも、前の区切りより後ろに region の中で現れるか。
-    数で始まる区切りは、負号の直後の位置では数えない（「- 5 mg」の中の「5 mg」を通さない・#19）"""
-    signed = [bool(SIGNED_NUMBER.match(p)) for p in pieces]
-    pos = 0
-    for piece, number in zip(pieces, signed):
-        at = region.find(piece, pos)
-        while at >= 0 and number and _after_minus(region, at):
-            at = region.find(piece, at + 1)
-        if at < 0:
-            return False
-        pos = at + len(piece)
-    return True
+    """区切りがどれも、前の区切りより後ろに region の中で現れるか（_core.in_order）。"""
+    return _core.in_order(pieces, region)
 
 
 def _after_minus(region: str, at: int) -> bool:
-    """region の at の直前（空白を除く）が負号か。英数字の直後のハイフンは語の一部なので負号にしない"""
-    head = region[:at].rstrip()
-    if not head.endswith(MINUS):
-        return False
-    # 空白をはさむ en dash は範囲（2019 – 2020）か挿入のダッシュ。負号の en dash は数に接する（–0.5）。
-    # ハイフンは空白があっても負号とする（Markdown の「- 5 mg」・#19）
-    if head.endswith("\u2013") and len(head) != at:
-        return False
-    return not WORD_CHAR.fullmatch(head[-2:-1] or " ")
+    """region の at の直前（空白を除く）が負号か（_core.after_minus）。"""
+    return _core.after_minus(region, at)
 
 
 def esc(s: str) -> str:
@@ -267,6 +206,111 @@ def _fetched(log_path: str, _mtime: int) -> tuple[dict, dict]:
     return by_file, by_stem
 
 
+# 出典の値に入れない字。fetch.py が記録の時点で断つ範囲と同じ。記録ファイルは手で直せるため、読む側でも見る
+_META_UNSAFE = re.compile(r"[\x00-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u2028-\u202e\u2060-\u2069\ufeff]")
+UNKNOWN_META = "不明"
+
+
+def safe_origin(value) -> str:
+    """一次出典の値を表示してよい形にして返す。http(s) の URL か「不明」だけを通し、ほかは空文字（表示しない）。
+
+    fetch.check_origin と同じ規則にそろえる（スキームの大文字小文字は問わず、範囲外のポートと資格情報つきは通さない）。
+    記録は手で書き換えられることがあるため、記録時の検査に頼らず表示の側でも断る。
+    """
+    if not isinstance(value, str) or _META_UNSAFE.search(value):
+        return ""
+    value = value.strip()
+    if value == UNKNOWN_META:
+        return value
+    if not re.fullmatch(r"https?://[^\s\"'<>]+", value, re.I):
+        return ""
+    try:
+        parts = urlsplit(value)
+        _ = parts.port  # 範囲外のポートは読んだ時点で ValueError になる
+    except ValueError:
+        return ""
+    if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+        return ""
+    return "" if parts.username or parts.password else value
+
+
+@lru_cache(maxsize=64)
+def _fetched_origin(log_path: str, _mtime: int) -> tuple[dict, dict]:
+    """取得の記録から、原文ごとの一次出典と公開日を引く表を作る。（ファイル名→記録, 保存名→記録）。
+
+    _fetched と違い、url が空の行（ingest.py で元 URL が不明だった取り込み）も対象にする。
+    出典は元 URL とは別に記録されるため、url の有無に左右させない。
+    """
+    by_file, by_stem = {}, {}
+    try:
+        lines = Path(log_path).read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return by_file, by_stem
+    for line in lines:
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(r, dict) or "OK" not in (r.get("status"), r.get("result")):
+            continue
+        # origin・published の無い新しい OK 行も、同じ原文の古い行を打ち消す（一次資料で再取得したら、
+        # 先に二次資料として記録した出典を残さない）。info が空でも上書きする
+        info = {k: r[k] for k in ("origin", "published") if isinstance(r.get(k), str)}
+        file = r.get("file")
+        if isinstance(file, str) and file:
+            file = re.sub(r"^sources/", "", file)
+            by_file[file] = by_file[Path(file).name] = info
+            by_stem[Path(file).stem] = info
+        if isinstance(r.get("name"), str) and r["name"]:
+            by_stem[r["name"]] = info
+    return by_file, by_stem
+
+
+def source_provenance(src_dir: Path, file: str) -> dict:
+    """引用の原文について、取得の記録にある一次出典（origin）と公開日（published）を返す。無ければ空の dict。
+
+    返す値は記録のまま。表示に使うときは safe_origin を通す。
+    """
+    log = Path(src_dir).parent / "fetch-log.jsonl"
+    try:
+        by_file, by_stem = _fetched_origin(str(log), log.stat().st_mtime_ns)
+    except OSError:
+        return {}
+    for n in (file, Path(file).name):
+        if n in by_file:
+            return by_file[n]
+    return by_stem.get(Path(file).stem, {})
+
+
+def _same_page(a: str, b: str) -> bool:
+    """2つの URL が同じページか。http と https、www、末尾の /、# 以降の違いは同じものとして扱う。
+    ポートは別のサーバーを指すため区別する（既定の 80・443 は指定なしと同じ）。"""
+    def key(u: str) -> str:
+        p = urlsplit(u.strip())
+        port = p.port  # 範囲外のポートは ValueError（下で「別のページ」として扱う）
+        port_part = f":{port}" if port not in (None, 80, 443) else ""
+        return (f"{(p.hostname or '').lower().removeprefix('www.')}{port_part}{p.path.rstrip('/')}"
+                + (f"?{p.query}" if p.query else ""))
+    try:
+        return key(a) == key(b)
+    except ValueError:
+        return False
+
+
+def origin_meta_html(origin, page_url: str) -> str:
+    """引用の下に静かに添える「一次出典」。不明なら「一次出典: 不明」、元ページと同じ URL なら何も添えない。"""
+    shown = safe_origin(origin)
+    if not shown:
+        return ""
+    if shown == UNKNOWN_META:
+        return f'<span class="origin">一次出典: {UNKNOWN_META}</span>'
+    if page_url and _same_page(shown, page_url):
+        return ""
+    host = urlsplit(shown).hostname or shown
+    return (f'<span class="origin">一次出典: <a class="src" href="{esc(shown)}" target="_blank" rel="noopener noreferrer">'
+            f'{esc(host)}{OUT_ICON}</a></span>')
+
+
 def source_url(src_dir: Path, file: str) -> str:
     """引用の原文（sources/ からの相対）の元の URL を引く。見つからなければ空。
     map.md の「原文（sources/）」の表を先に見て、無ければ取得の記録（fetch-log.jsonl）を見る。
@@ -321,6 +365,10 @@ def quote_html(src_dir: Path, q: dict, ctx: list[str], c0: int) -> str:
     url = link_url(q.get("url")) or source_url(src_dir, q["file"])
     if url:
         meta.append(f'<a class="src" href="{esc(url)}" target="_blank" rel="noopener noreferrer">元のページを開く{OUT_ICON}</a>')
+    # 引用に origin があればそれを、無ければ取得の記録のものを使う。どちらも無ければ何も足さない
+    origin = q["origin"] if "origin" in q else source_provenance(src_dir, q["file"]).get("origin")
+    if origin_html := origin_meta_html(origin, url):
+        meta.append(origin_html)
     if q.get("mark"):
         meta.append(f'<span class="mark">{esc(q["mark"])}</span>')
     if q.get("context_note"):

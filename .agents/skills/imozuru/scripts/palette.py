@@ -4,7 +4,7 @@
 （CSS の変数）だけを使い、色の値を直接書かない。透かしは color-mix で役割の色から作る。
 tests/test_palette.py が、書き出したページの中の oklch() がすべてここの値かを確認する。
 
-外観は「昆虫の標本箱」（2026-10-21 かしぇが3つの棚の見本から A を選んだ）。胡桃材の濃い地に象牙の面、
+外観は「昆虫の標本箱」（2026-10-21 ユーザーが3つの棚の見本から A を選んだ）。胡桃材の濃い地に象牙の面、
 標本の色を点で入れる。文書（抜き書き・詳細レポート）は象牙の紙を地にし、暗い設定では胡桃材の地にする。
 """
 
@@ -33,7 +33,7 @@ SWATCH = {
     "amber-dark": "oklch(0.47 0.1 65)",
     "amber-light": "oklch(0.77 0.11 74)",
     "amber-hit": "oklch(0.35 0.045 70)",
-    # コルク。本体の地（2026-10-22 かしぇが「コルク板＋象牙の台紙」を選んだ）。象牙の文字 6.98・台紙との差 7.2
+    # コルク。本体の地（2026-10-22 ユーザーが「コルク板＋象牙の台紙」を選んだ）。象牙の文字 6.98・台紙との差 7.2
     "cork": "oklch(0.42 0.055 62)",
     # 真鍮。標本箱の金具（一覧の幅を変えるつまみ）
     "brass": "oklch(0.7 0.09 82)",
@@ -49,7 +49,9 @@ SWATCH = {
 DASH = {
     "paper": "walnut-4", "paper2": "walnut-2", "card": "walnut-5", "card2": "walnut-7", "line": "walnut-8",
     "lamp": "walnut-6", "side-bg": "walnut-1", "ink": "ivory-3", "sub": "ivory-6",
-    "ivory": "ivory-2", "ivory-ink": "sumi-2", "ivory-sub": "sumi-3", "ivory-line": "ivory-5",
+    "ivory": "ivory-2", "ivory-hi": "ivory-1", "ivory-warm": "ivory-4",
+    "ivory-ink": "sumi-2", "sumi": "sumi-1", "ivory-sub": "sumi-3", "ivory-line": "ivory-5",
+    "amber-dark": "amber-dark",
     "umbra": "umbra", "glass": "glass", "cork": "cork", "brass": "brass", "brass-dark": "brass-dark", "beni": "beni",
 }
 

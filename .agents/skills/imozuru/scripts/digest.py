@@ -13,7 +13,10 @@
 
 使い方:
     digest.py add <topic_dir> [--round N] [--by 誰]  … 標準入力の JSON を queries.jsonl に足す
-        JSON は記録の配列: [{"query", "method"?, "round"?, "by"?, "hits": [{"title", "url", "also"?}]}]
+        JSON は記録の配列: [{"query", "method"?, "round"?, "by"?, "route"?, "deadends"?,
+                            "hits": [{"title", "url", "also"?}]}]
+        route は探索ルートの id、deadends は探したが無かった場所 [{"where", "query"?, "note"?}]。
+        どちらも記載されたときだけ保存し、調査記録に添える
         --round・--by は、記録に無いときの既定値
     digest.py <topic_dir>          … digest.json と queries.jsonl → digest.html
     digest.py <topic_dir> --check  … 照合だけして HTML は作らない
@@ -39,6 +42,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _core  # noqa: E402  URL の鍵は chain.py・corpus.py と同じ関数で作る
 import report  # noqa: E402  照合と引用の描画は抜き書きと同じものを使う
 import skin  # noqa: E402  見た目（コルク板と象牙の紙）は抜き書き・ダッシュボードと共通
 
@@ -54,9 +58,9 @@ LEVELS = (("lv1", "Lv1", "前提知識が無い人向け"),
 def append_records(topic: Path, records: list[dict]) -> int:
     """検索の記録を queries.jsonl の末尾に足す。足した件数を返す。"""
     topic.mkdir(parents=True, exist_ok=True)
-    with (topic / QUERIES).open("a", encoding="utf-8") as f:
-        for r in records:
-            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    # 複数のプロセス（chain.py の --log と digest.py add）が同時に追加しても、行が混ざらないようロックの下で書く。
+    # symlink の queries.jsonl には書かない（OSError）
+    _core.locked_append_jsonl_batch(topic / QUERIES, records)
     return len(records)
 
 
@@ -78,28 +82,73 @@ def normalize_record(r: dict, round_: int | None, by: str | None) -> dict:
     rnd = r.get("round", round_)
     if type(rnd) is not int:
         raise ValueError(f"周（round）が整数でない: {r['query']}")
-    return {"round": rnd, "by": str(r.get("by") or by or "不明"),
-            "method": str(r.get("method") or "WebSearch"), "query": r["query"], "hits": out_hits}
+    out = {"round": rnd, "by": str(r.get("by") or by or "不明"),
+           "method": str(r.get("method") or "WebSearch"), "query": r["query"], "hits": out_hits}
+    # route・deadends は任意。無い記録のキーは増やさず、従来の queries.jsonl と同じ形に保つ
+    if r.get("route") is not None:
+        if not isinstance(r["route"], str):
+            raise ValueError(f"route が文字列でない: {r['query']}")
+        if r["route"].strip():
+            out["route"] = r["route"].strip()
+    if r.get("deadends") is not None:
+        out["deadends"] = normalize_deadends(r["deadends"], r["query"])
+    return out
+
+
+def normalize_deadends(raw, query: str) -> list[dict]:
+    """行き止まり（探したが無かった場所）の形を検査する。where が空の要素や、文字列でない項目は受け付けない。
+
+    黙って捨てると「探したのに記録が残らない」になり、後から同じ場所をまた探す無駄が出るため、型の誤りはエラーにする。
+    """
+    if not isinstance(raw, list):
+        raise ValueError(f"deadends が配列でない: {query}")
+    out = []
+    for d in raw:
+        if not isinstance(d, dict):
+            raise ValueError(f"deadends の要素がオブジェクトでない: {query}")
+        for key in ("where", "query", "note"):
+            if d.get(key) is not None and not isinstance(d[key], str):
+                raise ValueError(f"deadends の {key} が文字列でない: {query}")
+        if not str(d.get("where") or "").strip():
+            raise ValueError(f"deadends の where が空: {query}")
+        out.append({"where": d["where"], "query": d.get("query") or "", "note": d.get("note") or ""})
+    return out
 
 
 def url_key(url: str) -> str:
-    """照合用に URL をそろえる。http と https、www、末尾の /、#以降の違いは同じものとして扱う。"""
-    try:
-        p = urlsplit(url.strip())
-    except ValueError:
-        return url.strip()
-    host = (p.hostname or "").lower().removeprefix("www.")
-    path = p.path.rstrip("/")
-    return f"{host}{path}" + (f"?{p.query}" if p.query else "")
+    """照合用に URL をそろえる。_core.normalize_url_key に任せる（chain.py・corpus.py と同じ鍵になる）。
+
+    http と https、www、既定ポート、末尾の /、#以降、追跡用パラメータ、arXiv の abs／pdf／バージョン、DOI の URL の違いは
+    同じものとして扱う。読めない値は、前後の空白を外した文字列のまま返して落とさない。
+    """
+    return _core.normalize_url_key(url, strict=False)
 
 
 def load_jsonl(path: Path) -> list[dict]:
+    """JSONL のオブジェクトの行を読む。壊れた行（JSON でない・UTF-8 でない・オブジェクトでない）は飛ばす。
+
+    追記の途中で落ちた半端な 1 行や、手で直したときの誤りで、記録の全体を読めなくしないため。
+    飛ばした行の番号は標準エラーへ知らせる（黙って捨てない）。
+    """
     if not path.is_file():
         return []
     rows = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if line.strip():
-            rows.append(json.loads(line))
+    skipped: list[int] = []
+    for number, raw in enumerate(path.read_bytes().split(b"\n"), start=1):
+        if not raw.strip():
+            continue
+        try:
+            row = json.loads(raw.rstrip(b"\r").decode("utf-8"))
+        except ValueError:  # JSON の誤りも UnicodeDecodeError も ValueError の仲間
+            skipped.append(number)
+            continue
+        if isinstance(row, dict):
+            rows.append(row)
+        else:
+            skipped.append(number)
+    if skipped:
+        shown = ",".join(map(str, skipped[:10])) + ("…" if len(skipped) > 10 else "")
+        print(f"警告: {path.name} の {len(skipped)} 行を読めず飛ばした（行 {shown}）", file=sys.stderr)
     return rows
 
 
@@ -278,6 +327,35 @@ def sites_html(records: list[dict], fetched: dict[str, dict]) -> str:
     return out
 
 
+def route_label(r: dict) -> str:
+    """検索語の横に、探索ルートの id を静かに添える。queries.jsonl は手書きや旧版もあり得るため、型を見て読む。"""
+    route = r.get("route")
+    return f"・ルート {esc(route)}" if isinstance(route, str) and route.strip() else ""
+
+
+def deadends_html(records: list[dict]) -> str:
+    """記録に残された行き止まりを、1つの一覧にまとめる。無ければ何も出さない（従来のページと同じ）。"""
+    items = []
+    for r in records:
+        raw = r.get("deadends")
+        if not isinstance(raw, list):
+            continue
+        for d in raw:
+            if not isinstance(d, dict) or not isinstance(d.get("where"), str) or not d["where"].strip():
+                continue
+            query = d.get("query") if isinstance(d.get("query"), str) and d["query"].strip() else r.get("query")
+            note = d.get("note") if isinstance(d.get("note"), str) and d["note"].strip() else ""
+            meta = [f"検索語「{esc(str(query))}」"] if query else []
+            if isinstance(r.get("route"), str) and r["route"].strip():
+                meta.append(f"ルート {esc(r['route'])}")
+            tail = f'<span class="cn">{" ・ ".join(meta)}</span>' if meta else ""
+            items.append(f'<li><span class="tag">行き止まり</span> {esc(d["where"])}'
+                         + (f' <span class="note">{esc(note)}</span>' if note else "") + f" {tail}</li>")
+    if not items:
+        return ""
+    return '<h3>見つからなかった場所（行き止まり）</h3><ul class="hits deadends">' + "".join(items) + "</ul>"
+
+
 def records_html(records: list[dict], fetched: dict[str, dict]) -> str:
     """検索の全記録。サイトごとの集計を先に置き、検索語ごとの全件は周ごとに折りたたむ。"""
     linked = set()
@@ -292,7 +370,8 @@ def records_html(records: list[dict], fetched: dict[str, dict]) -> str:
         n_hits = sum(len(r["hits"]) for r in rs)
         body.append(f"<details><summary>{esc(str(rnd))}周目（検索 {len(rs)}本・ヒット {n_hits}件）</summary>")
         for r in rs:
-            body.append(f'<h4>「{esc(r["query"])}」<span class="meta">{esc(r["by"])}・{esc(r["method"])}</span></h4>')
+            body.append(f'<h4>「{esc(r["query"])}」<span class="meta">{esc(r["by"])}・{esc(r["method"])}'
+                        f'{route_label(r)}</span></h4>')
             if not r["hits"]:
                 body.append('<p class="note">ヒット0</p>')
                 continue
@@ -310,6 +389,8 @@ def records_html(records: list[dict], fetched: dict[str, dict]) -> str:
                 body.append(f"<li>{tag} {link(h['url'], h['title'])}</li>")
             body.append("</ul>")
         body.append("</details>")
+    if deadends := deadends_html(records):
+        body.append(deadends)
     loose = [f for k, f in fetched.items() if k not in linked]
     if loose:
         body.append('<h3>検索結果以外から取得した原文</h3><ul class="hits">')
@@ -338,7 +419,7 @@ ul.claims li{margin:.35rem 0;display:flex;gap:.5rem;align-items:baseline}
 .st1{border-style:dotted}
 .st2{border-style:dashed;color:var(--sub);border-color:var(--sub)}
 .levels>input{position:absolute;opacity:0;pointer-events:none}
-/* 3編のタブは同じ幅で1段に並べる。折り返すと、スマホで Lv3 だけが2段目に落ちた（2026-10-22 かしぇ） */
+/* 3編のタブは同じ幅で1段に並べる。折り返すと、スマホで Lv3 だけが2段目に落ちた（2026-10-22 ユーザーの指摘） */
 .tabs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.4rem;margin:0;border-bottom:1px solid var(--line)}
 @media (max-width:600px){.tabs label{padding:.4rem .5rem .45rem;font-size:.92rem}.tabs label small{font-size:.62rem;line-height:1.35}}
 /* 紙の中の最初の見出し（要旨など）は、ピンと切り替えの札の下に少し間を取る */
@@ -413,7 +494,7 @@ def build(topic: Path, check_only: bool) -> int:
         nav.append('<a href="#open">未解決の点</a>')
     sections.append(records_html(records, fetched))
     nav.append('<a href="#record">調査記録</a>')
-    # 操作の案内は書かない（2026-10-21 かしぇ「長々と注釈や操作案内を書きたくない」）。調査記録が機械の生成であることは見出しの札が示す
+    # 操作の案内は書かない（2026-10-21 ユーザーの指摘「長々と注釈や操作案内を書きたくない」）。調査記録が機械の生成であることは見出しの札が示す
     body = ['<section class="sheet">', f"<h1>{esc(data['title'])}</h1>", overview_html(data),
             "<nav>" + "".join(nav) + "</nav></section>"]
     body += sections

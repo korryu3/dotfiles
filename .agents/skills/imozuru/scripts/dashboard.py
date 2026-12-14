@@ -12,7 +12,7 @@
         research_dir … 調査の置き場（既定 ~/research）。直下のフォルダを1件の調査として読む
         --runs       … 回した記録の台帳（任意）。「調査を区切った理由」「感覚と合った？」の列を読む
         --out        … 書き出す先（既定 <research_dir>/index.html）
-        --bundle DIR … ページと各調査の文書（詳細レポート・抜き書き・map.md・log.md）だけを DIR に写す。
+        --bundle DIR … ページと各調査の文書（洞察レポート・詳細レポート・抜き書き・map.md・log.md）だけを DIR に写す。
                        原文（sources/）は写さない。スマホで見るためにどこかへ載せる束で、入れたファイルの一覧を出す
         --serve [PORT] … ページと文書を 127.0.0.1:PORT（既定 8765）で配る。読み取り専用で、合言葉つきの URL を出す。
                        合言葉は IMOZURU_SERVE_TOKEN で固定できる（スマホのブックマークを保つため）
@@ -21,10 +21,12 @@
 import base64
 import hashlib
 import html
+import io
 import json
 import os
 import re
 import shutil
+import stat
 import sys
 import tempfile
 import unicodedata
@@ -37,13 +39,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import palette  # noqa: E402
 from palette import THEMES  # noqa: E402
 import skin  # noqa: E402  文書（md の表示）の見た目
+import _core  # noqa: E402  原文の本数とハッシュは imogui との食い違いを避けるため1か所で数える
 
 esc = lambda s: html.escape(str(s), quote=True)  # noqa: E731
 
 # 区切った理由の自動分類。記録の文は書き手ごとに違うので、語で振り分ける。上から順に最初に当たったもの。
 # 分類はページで「自動分類」と明示し、元の文を必ず並べて見せる（分類の誤りを読み手が確かめられるように）
 # 区切った理由の分類ごとの標本の色（.rc1〜.rc4）。記録欠落は色を付けず破線
-# 分類名は4字の熟語にそろえる（2026-10-21 かしぇ「長くてAIっぽくて統一感がなくて冗長」）
+# 分類名は4字の熟語にそろえる（2026-10-21 ユーザーの指摘「長くてAIっぽくて統一感がなくて冗長」）
 REASON_COLOR = {"論点充足": 1, "一部充足": 2, "期限到達": 3, "取得不可": 4}
 REASON_RULES = (
     ("期限到達", ("約束", "打ち切", "試験運転", "上限")),
@@ -60,7 +63,14 @@ CHECK_ITEM = re.compile(r"^\s*-\s*\[([ xX])\]\s*(.+)$", re.M)
 SOURCE_ROW = re.compile(r"^\|(.+)\|\s*$", re.M)
 URL = re.compile(r"https?://[^\s|)>\]]+")
 # 日本語のフォルダ名を残しつつ、CSS の構文になる文字を一覧に入れない（2026-10-22 脆弱性レビュー）
-SLUG = re.compile(r"[\w-]+")
+SLUG = re.compile(r"[\w-]{1,120}")
+INSIGHTS_DIRNAME = "insights"
+# imogui.py が insight.html の、view.py が view.html・view-audit.html の <head> に埋め込む原文スナップショット（単一: v1、横断: v2）
+SNAPSHOT_META = re.compile(r'<meta\s+name="(?:imogui|imozuru)-sources-snapshot"\s+content="v1:(\d+):([0-9a-f]{16})"\s*/?>')
+SNAPSHOT_V2_META = re.compile(r'<meta\s+name="imogui-sources-snapshot"\s+content="v2:(\d+):(\d+):([0-9a-f]{16})"\s*/?>')
+TOPICS_META = re.compile(r'<meta\s+name="imogui-topics"\s+content="([^"]*)"\s*/?>')
+CATEGORY_META = re.compile(r'<meta\s+name="imogui-category"\s+content="([^"]*)"\s*/?>')
+HTML_TITLE_RE = re.compile(r"<title>([^<]+)</title>", re.I)
 
 
 def classify(reason: str) -> str:
@@ -171,11 +181,288 @@ def match_run(slug: str, runs: list[dict]) -> dict | None:
 
 
 def count_sources(src: Path) -> int:
-    """原文の本数。同じ名前の .pdf と .txt は1本と数える。"""
-    if not src.is_dir():
-        return 0
-    stems = {p.stem for p in src.iterdir() if p.is_file() or p.is_symlink()}
-    return len(stems)
+    """原文の本数。sources_snapshot と同じ走査規則（再帰・隠しファイル除外・symlink 除外・同語幹1本）で数える（_core.count_sources）。"""
+    return _core.count_sources(src)
+
+
+def sources_snapshot(src: Path) -> tuple[int, str]:
+    """sources/ の本数と内容ハッシュを返す（_core.sources_snapshot_tuple）。
+    imogui.py を import せずに独立動作を保ちつつ、insight.html 生成後の原文追加・変更を検知する。"""
+    return _core.sources_snapshot_tuple(src)
+
+
+def _read_html_head(path: Path) -> str:
+    """HTML 先頭のメタ領域（<style> または </head> まで、最大 64 KiB）を読む。"""
+    try:
+        with io.FileIO(path, "rb") as f:
+            raw = f.read(65536).decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+    cut = raw.lower().find("<style")
+    return raw[:cut] if cut >= 0 else raw.split("</head>", 1)[0]
+
+
+def insight_snapshot(path: Path) -> tuple[int, str] | None:
+    """insight.html の先頭から生成時点のスナップショットを読む。記録が無い旧版や読めないときは None。"""
+    if not topic_file(path):
+        return None
+    head = _read_html_head(path)
+    if not head:
+        return None
+    m = SNAPSHOT_META.search(head)
+    if not m:
+        return None
+    return int(m.group(1)), m.group(2)
+
+
+def stale_label(t: dict) -> str:
+    """洞察レポート生成後に原文が変わったトピックに出す短い印。"""
+    if t.get("missing_topics"):
+        return "参照元不足"
+    delta = t.get("insight_delta", 0)
+    if delta > 0:
+        return f"原文 +{delta}"
+    if delta < 0:
+        return f"原文 {delta}"
+    return "原文変更"
+
+def topic_stale(t: dict) -> bool:
+    """トピックの洞察レポートか統合ビュー（view.html）の、どちらかが生成後の原文の変更で古くなっているか。
+
+    Why: insight.html と view.html が同居するトピックでは、primary_doc（insight.html）が新しくても
+    view.html だけが古いことがある。片方でも古ければ一覧のバッジに出す。
+    """
+    return bool(t.get("insight_stale") or t.get("view_stale"))
+
+
+def regenerate_hint(doc: str | None) -> str:
+    """古くなった文書を作り直す道具の案内。統合ビューは view.py build、洞察レポートは imogui。"""
+    return "反映するには view.py build で再生成してください。" if doc == "view.html" else "反映するには imogui で再生成してください。"
+
+
+# 調査の文書として一覧に出す名前と見出し。旧世代（insight・digest・report）と v4 の統合ビュー・原稿が並んで出る
+DOC_FILES = (("insight.html", "洞察レポート"), ("view.html", "統合ビュー"), ("view-audit.html", "監査証跡"),
+             ("digest.html", "詳細レポート"), ("report.html", "抜き書き"), ("insight.md", "insight.md"),
+             ("article.md", "article.md"), ("map.md", "map.md"), ("log.md", "log.md"))
+
+
+def primary_doc_of(t: dict) -> str | None:
+    """一覧と地図が、そのトピックの洞察として開く文書。古い形の辞書（has_insight だけ）も受ける。"""
+    return t.get("primary_doc") or ("insight.html" if t.get("has_insight") else None)
+
+
+def apply_staleness(info: dict, d: Path) -> None:
+    """文書の生成後に原文が変わっていないかを、先頭のスナップショットと比べて info へ設定する。
+    primary_doc のスナップショットを insight_* に、view.html のものを view_stale に入れる。
+    スナップショットを持つ文書があるときだけハッシュを取り、走査全体の重さを抑える（現在の値は1回だけ数える）"""
+    current: list[tuple[int, str]] = []
+
+    def now() -> tuple[int, str]:
+        if not current:
+            current.append(sources_snapshot(d / "sources"))
+        return current[0]
+    primary = info.get("primary_doc")
+    if primary:
+        snap = insight_snapshot(d / primary)
+        if snap is not None:
+            info["insight_snap_count"], info["insight_cur_count"] = snap[0], now()[0]
+            if now() != snap:
+                info["insight_stale"] = True
+                info["insight_delta"] = now()[0] - snap[0]
+    if info.get("has_view"):
+        view_snap = insight_snapshot(d / "view.html")
+        info["view_stale"] = view_snap is not None and now() != view_snap
+
+
+def sources_snapshot_multi(root: Path, topic_slugs: list[str]) -> tuple[int, str, list[str]]:
+    """複数トピック横断のスナップショット（imogui.py の sources_snapshot_multi と同一仕様）。"""
+    overall = hashlib.sha256()
+    total = 0
+    missing: list[str] = []
+    for slug in sorted(list(dict.fromkeys(topic_slugs))[:50]):
+        if not SLUG.fullmatch(slug) or slug == INSIGHTS_DIRNAME:
+            missing.append(slug)
+            continue
+        tdir = root / slug
+        sdir = tdir / "sources"
+        if tdir.is_symlink() or not tdir.is_dir() or sdir.is_symlink() or not sdir.is_dir():
+            missing.append(slug)
+            continue
+        cnt, hx = sources_snapshot(sdir)
+        total += cnt
+        overall.update(f"{slug}\0v1:{cnt}:{hx}\n".encode("utf-8"))
+    return total, overall.hexdigest()[:16], missing
+
+
+def load_shelf(root: Path) -> dict[str, dict]:
+    """第2層 shelf.json を安全に読む。ファイルが無い・壊れているときは空辞書を返し、存在しない親や循環参照は親を外して返す。"""
+    path = root / "shelf.json"
+    if not topic_file(path):
+        return {}
+    try:
+        data = json.loads(read(path) or "null")
+    except ValueError:
+        return {}
+    if not isinstance(data, dict) or data.get("schema_version") != 1 or type(data.get("schema_version")) is not int or not isinstance(data.get("categories"), dict):
+        return {}
+    cats: dict[str, dict] = {}
+    for cid, entry in data["categories"].items():
+        if not (isinstance(cid, str) and SLUG.fullmatch(cid)) or not isinstance(entry, dict):
+            continue
+        name = entry.get("name")
+        if not isinstance(name, str) or not name.strip():
+            continue
+        parent = entry.get("parent")
+        if parent is not None and not (isinstance(parent, str) and SLUG.fullmatch(parent)):
+            parent = None
+        summary = entry.get("summary") if isinstance(entry.get("summary"), str) else ""
+        topics = [t for t in entry.get("topics", []) if isinstance(t, str) and SLUG.fullmatch(t) and t != INSIGHTS_DIRNAME] \
+            if isinstance(entry.get("topics"), list) else []
+        insights = [i for i in entry.get("insights", []) if isinstance(i, str) and SLUG.fullmatch(i)] \
+            if isinstance(entry.get("insights"), list) else []
+        cats[cid] = {"name": name.strip(), "parent": parent, "summary": summary.strip(),
+                     "topics": list(dict.fromkeys(topics)), "insights": list(dict.fromkeys(insights))}
+    # 存在しない親を外し、循環参照は閉路を閉じた辺だけを外す（閉路外の正常な子カテゴリの親は壊さない）
+    for entry in cats.values():
+        if entry["parent"] not in cats:
+            entry["parent"] = None
+    for cid in sorted(cats):
+        seen = {cid}
+        prev = cid
+        cur = cats[cid]["parent"]
+        while cur is not None:
+            if cur in seen:
+                cats[prev]["parent"] = None
+                break
+            seen.add(cur)
+            prev = cur
+            cur = cats[cur]["parent"] if cur in cats else None
+    return cats
+
+
+def category_path(cats: dict[str, dict], cid: str | None) -> str:
+    """親から子までのカテゴリ表示名を「 / 」区切りで返す（例: 創作 / 視覚表現 / 絵）。"""
+    if not cid or cid not in cats:
+        return ""
+    names: list[str] = []
+    seen: set[str] = set()
+    cur: str | None = cid
+    while cur and cur in cats and cur not in seen:
+        seen.add(cur)
+        names.append(cats[cur]["name"])
+        cur = cats[cur]["parent"]
+    return " / ".join(reversed(names))
+
+
+def _text_of(value: object) -> str:
+    """文字列そのもの、または {statement|text|claim|summary: 文字列} の形から本文を取る。取れなければ空。"""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, dict):
+        return next((value[k].strip() for k in ("statement", "text", "claim", "summary") if isinstance(value.get(k), str)), "")
+    return ""
+
+
+def _slug_of(item: object) -> str | None:
+    """トピックやカテゴリの参照（slug の文字列、または {slug|topic|id: 文字列}）から、安全な slug だけを取る。"""
+    if isinstance(item, dict):
+        item = next((item[k] for k in ("slug", "topic", "id") if isinstance(item.get(k), str)), None)
+    return item if isinstance(item, str) and SLUG.fullmatch(item) and item != INSIGHTS_DIRNAME else None
+
+
+def synthesis_fields(sdata: object) -> dict:
+    """synthesis.json の表示に使う欄だけを、読むだけで抽出する（ファイルは変更しない）。
+
+    v1（schema_version なし）と v2（schema_version: 2・topics[]・category）の両方を受け、thesis は文字列でも
+    {statement: …} の形でも読む。欠けた欄・想定外の型は空として扱い、例外にしない。
+    """
+    if not isinstance(sdata, dict):
+        return {}
+    topics = sdata.get("topics")
+    slugs = [slug for slug in map(_slug_of, topics) if slug] if isinstance(topics, list) else []
+    return {"title": _text_of(sdata.get("title")), "question": _text_of(sdata.get("question")),
+            "thesis": _text_of(sdata.get("thesis")), "date": _text_of(sdata.get("date")),
+            "topics": list(dict.fromkeys(slugs))[:50], "category": _slug_of(sdata.get("category"))}
+
+
+def collect_insights(root: Path, cats: dict[str, dict]) -> list[dict]:
+    """<research_dir>/insights/<slug>/ にある横断・親カテゴリの洞察レポートを収集する。"""
+    ins_root = root / INSIGHTS_DIRNAME
+    if ins_root.is_symlink() or not ins_root.is_dir():
+        return []
+    out: list[dict] = []
+    # shelf.json で洞察を紐づけているカテゴリ逆引き
+    ins_to_cat: dict[str, str] = {}
+    for cid, entry in cats.items():
+        for isug in entry["insights"]:
+            ins_to_cat.setdefault(isug, cid)
+    for d in sorted(ins_root.iterdir()):
+        if d.is_symlink() or not d.is_dir() or not SLUG.fullmatch(d.name):
+            continue
+        html_p = d / "insight.html"
+        if not topic_file(html_p):
+            continue
+        docs = [(n, lbl) for n, lbl in (("insight.html", "洞察レポート"), ("insight.md", "insight.md"))
+                if topic_file(d / n)]
+        head = _read_html_head(html_p)
+        title = question = thesis = date = ""
+        topics_list: list[str] = []
+        cat_id: str | None = None
+        synth_p = d / "synthesis.json"
+        if topic_file(synth_p):
+            try:
+                sdata = json.loads(read(synth_p) or "null")
+            except ValueError:
+                sdata = None
+            fields = synthesis_fields(sdata)
+            title, question, thesis, date = (fields.get(k, "") for k in ("title", "question", "thesis", "date"))
+            topics_list, cat_id = fields.get("topics", []), fields.get("category")
+        if not title:
+            tm = HTML_TITLE_RE.search(head)
+            title = html.unescape(tm.group(1)).strip() if tm else d.name
+        if not topics_list:
+            mt = TOPICS_META.search(head)
+            if mt and mt.group(1):
+                topics_list = list(dict.fromkeys(
+                    t for t in mt.group(1).split(",") if SLUG.fullmatch(t) and t != INSIGHTS_DIRNAME
+                ))[:50]
+        if not cat_id:
+            mc = CATEGORY_META.search(head)
+            if mc and SLUG.fullmatch(mc.group(1)):
+                cat_id = mc.group(1)
+            else:
+                cat_id = ins_to_cat.get(d.name)
+        stale = False
+        delta = 0
+        snap_count = cur_count = None
+        missing_topics: list[str] = []
+        mv2 = SNAPSHOT_V2_META.search(head)
+        if mv2 and topics_list:
+            snap_tcnt, snap_scnt, snap_hex = int(mv2.group(1)), int(mv2.group(2)), mv2.group(3)
+            cur_scnt, cur_hex, missing_topics = sources_snapshot_multi(root, topics_list)
+            snap_count, cur_count = snap_scnt, cur_scnt
+            if missing_topics or snap_tcnt != len(topics_list) or cur_scnt != snap_scnt or cur_hex != snap_hex:
+                stale = True
+                delta = cur_scnt - snap_scnt
+        out.append({
+            "slug": d.name,
+            "doc_prefix": f"{INSIGHTS_DIRNAME}/{d.name}",
+            "title": title,
+            "question": question,
+            "thesis": thesis,
+            "date": date,
+            "topics": topics_list,
+            "category": cat_id,
+            "category_path": category_path(cats, cat_id) or (cat_id or ""),
+            "docs": docs,
+            "has_insight": True,
+            "insight_stale": stale,
+            "insight_delta": delta,
+            "insight_snap_count": snap_count,
+            "insight_cur_count": cur_count,
+            "missing_topics": missing_topics,
+        })
+    return sorted(out, key=lambda x: (x["date"] or "0000", x["slug"]), reverse=True)
 
 
 def source_hosts(map_text: str) -> list[str]:
@@ -203,11 +490,11 @@ def topic_info(d: Path, runs: list[dict]) -> dict:
     q = re.search(r"^問い[:：]\s*(.+)$", map_text, re.M)
     info["question"] = q.group(1).strip() if q else ""
     # 一覧の検索で、漢字の語をひらがなやローマ字でも当てるための読み。調べるときに問いの主な語の読みを書く。
-    # 読みの辞書は外部のデータしか無く（Migemo も Sudachi も）、標準ライブラリだけでは付けられない（2026-10-22 かしぇ「map.md に読みを書く」）
+    # 読みの辞書は外部のデータしか無く（Migemo も Sudachi も）、標準ライブラリだけでは付けられない（2026-10-22 ユーザーの指摘「map.md に読みを書く」）
     r = re.search(r"^読み[:：]\s*(.+)$", map_text, re.M)
     info["reading"] = r.group(1).strip() if r else ""
     # 一覧と詳細の見出しに出す短い題。問いは調べる範囲を決める文で長くなるので、見出しは別に持つ
-    # （2026-10-22 かしぇ「タイトルに文字数制限つけるか」→ 問いは縛らず、20字までの「題:」を足す）
+    # （2026-10-22 ユーザーの指摘「タイトルに文字数制限つけるか」→ 問いは縛らず、20字までの「題:」を足す）
     ti = re.search(r"^題[:：]\s*(.+)$", map_text, re.M)
     info["title"] = ti.group(1).strip() if ti else ""
     date = re.search(r"(20\d\d-\d\d-\d\d)", log_text) or re.search(r"(20\d\d-\d\d-\d\d)", map_text)
@@ -215,7 +502,7 @@ def topic_info(d: Path, runs: list[dict]) -> dict:
     rounds = [int(n) for n in ROUND_HEAD.findall(log_text)]
     records = load_jsonl(d / "queries.jsonl")
     if records:
-        rounds += [r.get("round", 0) for r in records if isinstance(r.get("round"), int)]
+        rounds += [r.get("round", 0) for r in records if type(r.get("round")) is int]
     # 周は SKILL.md の定義どおり、1周目以降にたどった周の数（0周目は地図づくりなので数えない）。
     # 台帳（runs.md）は行によって 0周目を数えたり数えなかったりするので、台帳の値は別に原文のまま見せる
     info["rounds"] = len({r for r in rounds if r >= 1}) if rounds else None
@@ -230,9 +517,12 @@ def topic_info(d: Path, runs: list[dict]) -> dict:
         except ValueError:
             data = None
         if isinstance(data, dict):
-            info.setdefault("stopped", data.get("stopped", ""))
+            stopped = data.get("stopped")
+            if isinstance(stopped, str) and stopped:
+                info.setdefault("stopped", stopped)
             if not claims and isinstance(data.get("claims"), list):
-                claims = [(c.get("claim", ""), c.get("status", "")) for c in data["claims"] if isinstance(c, dict)]
+                claims = [(c.get("claim", ""), c.get("status", "")) for c in data["claims"]
+                          if isinstance(c, dict) and isinstance(c.get("claim", ""), str) and isinstance(c.get("status", ""), str)]
     if not claims:
         claims = [(text.strip(), "根拠あり" if mark.lower() == "x" else "未確認")
                   for mark, text in CHECK_ITEM.findall(section(map_text, "調査の論点"))]
@@ -246,23 +536,47 @@ def topic_info(d: Path, runs: list[dict]) -> dict:
     info["reason_class"] = classify(reason) if reason else "記録欠落"
 
     info["searches"] = len(records) if records else None
-    info["hits"] = sum(len(r.get("hits", [])) for r in records) if records else None
+    info["hits"] = sum(len(r["hits"]) for r in records if isinstance(r.get("hits"), list)) if records else None
     fetches = load_jsonl(d / "fetch-log.jsonl")
     info["fetch_ok"] = sum(1 for f in fetches if f.get("status") == "OK") if fetches else None
     info["fetch_ng"] = sum(1 for f in fetches if f.get("status") == "FAIL") if fetches else None
-    info["docs"] = [(name, label) for name, label in (("digest.html", "詳細レポート"), ("report.html", "抜き書き"),
-                                                       ("map.md", "map.md"), ("log.md", "log.md"))
-                    if topic_file(d / name)]
+    info["docs"] = [(name, label) for name, label in DOC_FILES if topic_file(d / name)]
+    names = {name for name, _ in info["docs"]}
+    has_insight = "insight.html" in names
+    info["has_insight"] = has_insight
+    info["has_view"] = "view.html" in names
+    # 一覧と地図が開く先。単一トピックの主力である view.html を優先し、無い場合だけ旧来の insight.html を開く
+    info["primary_doc"] = "view.html" if info["has_view"] else ("insight.html" if has_insight else None)
+    info["insight_stale"] = False
+    info["view_stale"] = False
+    info["insight_delta"] = 0
+    info["insight_snap_count"] = None
+    info["insight_cur_count"] = None
+    apply_staleness(info, d)
     return info
 
 
 def write_bundle(topics: list[dict], root: Path, dest: Path) -> int:
     """ページと文書だけを dest に写す。文書の中の相対リンクは同じ並びのまま動く。
     束は調査の中身そのもの（原文からの引用を含む）なので、何を入れたかを1件ずつ出す（2026-10-21 council の Critic）"""
+    cats = load_shelf(root)
+    cross_insights = collect_insights(root, cats)
     # 途中まで書いてからリンクに気付くと、既存の束も壊すので先に全出力先を調べる（2026-10-22 脆弱性レビュー）
     paths = [dest / "index.html", dest / ICON.name]
     paths += [dest / t["slug"] for t in topics]
-    paths += [dest / t["slug"] / name for t in topics for name, _ in t["docs"]]
+    for t in topics:
+        for name, _ in t["docs"]:
+            paths.append(dest / t["slug"] / name)
+            if name.endswith(".md"):
+                paths.append(dest / t["slug"] / f"{name}.html")
+    if cross_insights:
+        paths.append(dest / INSIGHTS_DIRNAME)
+        paths += [dest / INSIGHTS_DIRNAME / ins["slug"] for ins in cross_insights]
+        for ins in cross_insights:
+            for name, _ in ins["docs"]:
+                paths.append(dest / INSIGHTS_DIRNAME / ins["slug"] / name)
+                if name.endswith(".md"):
+                    paths.append(dest / INSIGHTS_DIRNAME / ins["slug"] / f"{name}.html")
     for path in paths:
         for p in (path, *path.parents):
             if p.is_symlink():
@@ -271,7 +585,7 @@ def write_bundle(topics: list[dict], root: Path, dest: Path) -> int:
         print(f"束の置き場は調査の置き場の外にする: {dest}", file=sys.stderr)
         return 2
     dest.mkdir(parents=True, exist_ok=True)
-    (dest / "index.html").write_text(render(topics, root), encoding="utf-8")
+    (dest / "index.html").write_text(render(topics, root, bundled=True), encoding="utf-8")
     files = ["index.html"]
     if ICON.is_file():
         shutil.copyfile(ICON, dest / ICON.name)
@@ -282,16 +596,40 @@ def write_bundle(topics: list[dict], root: Path, dest: Path) -> int:
             src = root / t["slug"] / name
             if not topic_file(src):
                 continue
+            raw = src.read_bytes()
             if name.endswith(".html"):
-                (dest / t["slug"] / name).write_bytes(with_back(name, src.read_bytes(), t["slug"]))
+                (dest / t["slug"] / name).write_bytes(with_back(name, raw, t["slug"]))
+                files.append(f'{t["slug"]}/{name}')
             else:
                 shutil.copyfile(src, dest / t["slug"] / name)
-            files.append(f'{t["slug"]}/{name}')
+                files.append(f'{t["slug"]}/{name}')
+                if name.endswith(".md"):
+                    # 静的配信した束の iframe でも .md を text/html として読めるよう、戻るボタン付き HTML ファイルも出力する
+                    (dest / t["slug"] / f"{name}.html").write_bytes(with_back(name, raw, t["slug"]))
+                    files.append(f'{t["slug"]}/{name}.html')
+    for ins in cross_insights:
+        for name, _ in ins["docs"]:
+            out_dir = dest / INSIGHTS_DIRNAME / ins["slug"]
+            out_dir.mkdir(parents=True, exist_ok=True)
+            src = root / INSIGHTS_DIRNAME / ins["slug"] / name
+            if not topic_file(src):
+                continue
+            raw = src.read_bytes()
+            back_href = f"../../index.html#i-{esc(ins['slug'])}"
+            if name.endswith(".html"):
+                (out_dir / name).write_bytes(with_back(name, raw, ins["slug"], back_href=back_href))
+                files.append(f'{INSIGHTS_DIRNAME}/{ins["slug"]}/{name}')
+            else:
+                shutil.copyfile(src, out_dir / name)
+                files.append(f'{INSIGHTS_DIRNAME}/{ins["slug"]}/{name}')
+                if name.endswith(".md"):
+                    (out_dir / f"{name}.html").write_bytes(with_back(name, raw, ins["slug"], back_href=back_href))
+                    files.append(f'{INSIGHTS_DIRNAME}/{ins["slug"]}/{name}.html')
     size = sum((dest / f).stat().st_size for f in files)
     for f in files:
         print(f)
     print(f"→ {dest}（{len(files)} ファイル・{size / 1e6:.1f} MB。原文は入れていない）")
-    print("注意: 詳細レポートと抜き書きには原文からの引用が入る。束を人に渡すときや公開の場所へ置くときは中身を確かめる")
+    print("注意: 洞察レポート・詳細レポート・抜き書きには原文からの引用が入る。束を人に渡すときや公開の場所へ置くときは中身を確かめる")
     return 0
 
 
@@ -317,9 +655,9 @@ def hud_css(scheme: str) -> str:
 
 # 文書だけを1枚のページとして開いたとき（窓口の ?print=1）に、文の根拠と問いの答えを開いて印刷の画面を出す。
 # iPhone の Safari は、枠（iframe）の文書の印刷を頼んでも画面全体を刷り、一覧やボタンが付いて文書は1ページ目で切れた
-# （2026-10-25 かしぇ「pdf印刷の時　文字以外の余計な要素がついてくる」）。書体が届いてから刷り、
+# （2026-10-25 ユーザーの指摘「pdf印刷の時　文字以外の余計な要素がついてくる」）。書体が届いてから刷り、
 # 読み込み直しで二度刷らないよう URL から ?print=1 を外す
-PRINT_NOW_JS = ("(function(){function go(){document.querySelectorAll('details.s:not([open]),details.ans:not([open])').forEach(function(d){d.open=true});"
+PRINT_NOW_JS = ("(function(){function go(){document.querySelectorAll('details.s:not([open]),details.ans:not([open]),ol.notes>li>details:not([open]),details.level:not([open]),details.sq:not([open]),details.threat:not([open])').forEach(function(d){d.open=true});"
                 "try{history.replaceState(null,'',location.pathname)}catch(x){}setTimeout(function(){window.print()},250)}"
                 "function ready(){(document.fonts&&document.fonts.ready?document.fonts.ready:Promise.resolve()).then(go)}"
                 "if(document.readyState==='complete')ready();else addEventListener('load',ready)})();")
@@ -336,26 +674,30 @@ def allow_script(text: str, js: str) -> str:
     return text[:m.start(2)] + csp + text[m.end(2):]
 
 
-def with_back(name: str, data: bytes, slug: str, hud: bool = True, print_now: bool = False) -> bytes:
+def with_back(name: str, data: bytes, slug: str, hud: bool = True, print_now: bool = False,
+              back_href: str | None = None) -> bytes:
     """文書は単体で書き出されていて、ダッシュボードへ戻る導線を持たない。配るときに左下へ戻るボタンを足す。
     map.md・log.md は文字のまま返すとボタンを置けないので、ダッシュボードと同じ胡桃材の地のページに包む。
     戻り先は相対（../index.html）にして、配る窓口でも束でも同じに動かす。
     print_now は、開いたらすぐ印刷の画面を出す（PRINT_NOW_JS）"""
     md = name.endswith(".md")
+    href = back_href or f"../index.html#t-{esc(slug)}"
     # 文書はどれもダッシュボードと同じコルク板の暗い地に置く（skin.py）ので、戻るボタンは暗い地用の象牙色。
     # ダッシュボードの本体の枠（iframe）に出すときは、ヘッダーと一覧が残るので戻るボタンは要らない（hud=False・窓口の ?embed=1）。
     # 束を枠に出したときは消せないので、押したら枠ではなく画面全体を戻す（target=_top）
     hud = (f'<style>{hud_css("dark")}</style>'
-           f'<a class="imz-hud" href="../index.html#t-{esc(slug)}" target="_top" aria-label="調査記録へ戻る">{HUD_ICON}</a>') if hud else ""
+           f'<a class="imz-hud" href="{href}" target="_top" aria-label="調査記録へ戻る">{HUD_ICON}</a>') if hud else ""
     text = data.decode("utf-8", errors="replace")
     if md:
-        # map.md・log.md は、見出し・箇条書き・表などに組んで象牙の紙に載せる（2026-10-22 かしぇ「mdはちゃんとプレビューするようにしたい」）。
+        # map.md・log.md は、見出し・箇条書き・表などに組んで象牙の紙に載せる（2026-10-22 ユーザーの指摘「mdはちゃんとプレビューするようにしたい」）。
         # 中身は他人が書いた文を含むので、skin.md_html が全部エスケープしてから組む
         body = f'<article class="sheet md">{skin.md_html(text)}</article>{hud}'
         return skin.page(f"{slug} {name}", body, extra_head=f"<style>{skin.CSS}</style>",
                          scripts=(PRINT_NOW_JS,) if print_now else ()).encode()
-    # 前に書き出した文書は印刷の見た目（skin.PRINT_CSS）を持たないので、配るときに足す。文書の CSP は style を許している
-    hud += f"<style>{skin.PRINT_CSS}</style>"
+    # 前に書き出した文書は印刷の見た目（skin.PRINT_CSS）とカスタムスクロールバー（skin.SCROLL_CSS）を持たないため、配布時に追加する。
+    # カスタムスクロールバーは --cork を持つ現行スキン文書にだけ当て、旧式 HTML の色欠けを防ぐ。文書の CSP は style を許している
+    scroll_css = skin.SCROLL_CSS if "--cork:" in text else ""
+    hud += f"<style>{skin.PRINT_CSS}{scroll_css}</style>"
     if print_now:
         text = allow_script(text, PRINT_NOW_JS)
         hud += f"<script>{PRINT_NOW_JS}</script>"
@@ -363,7 +705,10 @@ def with_back(name: str, data: bytes, slug: str, hud: bool = True, print_now: bo
     return (text[:i] + hud + text[i:] if i >= 0 else text + hud).encode()
 
 
-def make_handler(root: Path, runs: list[dict], token: str):
+SERVE_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{16,128}")
+
+
+def make_handler(root: Path, runs: list[dict], token: str, runs_path: Path | None = None):
     """ページと文書だけを返す読み取り専用の窓口。返す先は collect() の文書の一覧に在るものに限る＝
     パスを組み立てて開かないので、sources/ や置き場の外へは届かない。
     合言葉は最初に ?k= で受け取り、以後は cookie で通す（Tailscale の外へ出す道具で開いたときの最後の鍵）"""
@@ -406,26 +751,44 @@ def make_handler(root: Path, runs: list[dict], token: str):
                 return self.reply(403, "text/plain; charset=utf-8", "合言葉が要る（起動したときに出た URL で開く）".encode())
             if path == "/manifest.webmanifest":
                 return self.reply(200, "application/manifest+json", json.dumps(manifest(token), ensure_ascii=False).encode())
-            topics = collect(root, runs)
+            active_runs = load_runs(runs_path) if runs_path is not None else runs
+            topics = collect(root, active_runs)
             if path in ("/", "/index.html"):
                 body = render(topics, root, served=True).encode()
                 ctype = "text/html; charset=utf-8"
             else:
-                slug, _, name = path.strip("/").partition("/")
-                docs = {(t["slug"], n): root / t["slug"] / n for t in topics for n, _ in t["docs"]}
-                src = docs.get((slug, name))
-                if src is None or not topic_file(src):
+                rel = path.strip("/")
+                cats = load_shelf(root)
+                cross_insights = collect_insights(root, cats)
+                docs: dict[str, tuple[Path, str, str, str | None]] = {
+                    f"{t['slug']}/{n}": (root / t["slug"] / n, n, t["slug"], None)
+                    for t in topics for n, _ in t["docs"]
+                }
+                for ins in cross_insights:
+                    for n, _ in ins["docs"]:
+                        docs[f"{INSIGHTS_DIRNAME}/{ins['slug']}/{n}"] = (
+                            root / INSIGHTS_DIRNAME / ins["slug"] / n,
+                            n,
+                            ins["slug"],
+                            f"../../index.html#i-{esc(ins['slug'])}",
+                        )
+                hit = docs.get(rel)
+                if hit is None or not topic_file(hit[0]):
                     return self.reply(404, "text/plain; charset=utf-8", "無い".encode())
+                src, name, slug, back_href = hit
                 q = parse_qs(query)
-                body = with_back(name, src.read_bytes(), slug, hud="embed" not in q, print_now="print" in q)
+                body = with_back(name, src.read_bytes(), slug, hud="embed" not in q,
+                                 print_now="print" in q, back_href=back_href)
                 ctype = "text/html; charset=utf-8"
-            extra = {"Set-Cookie": f"imozuru={token}; Path=/; HttpOnly; SameSite=Strict"} if token and given else {}
+            secure_attr = "; Secure" if host.partition(":")[0].endswith(".ts.net") else ""
+            extra = {"Set-Cookie": f"imozuru={token}; Path=/; HttpOnly; SameSite=Strict{secure_attr}"} if token and given else {}
             self.reply(200, ctype, body, extra)
 
         def reply(self, code, ctype, body, extra=None):
             self.send_response(code)
             for k, v in {"Content-Type": ctype, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
-                         "Referrer-Policy": "no-referrer", **(extra or {})}.items():
+                         "Referrer-Policy": "no-referrer", "X-Frame-Options": "SAMEORIGIN",
+                         "Content-Security-Policy": "frame-ancestors 'self'", **(extra or {})}.items():
                 self.send_header(k, v)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -439,7 +802,7 @@ def make_handler(root: Path, runs: list[dict], token: str):
 
 
 def manifest(token: str) -> dict:
-    """アプリとして入れるための指定（2026-10-25 かしぇ「アプリとしてインストール推奨をもっと押し出したい（ＰＣも）」）。
+    """アプリとして入れるための指定（2026-10-25 ユーザーの指摘「アプリとしてインストール推奨をもっと押し出したい（ＰＣも）」）。
     合言葉を持つ相手にだけ返し（窓口の合言葉の確認を通ったあと）、起動の URL に合言葉を入れる。
     iPhone のホーム画面のアプリは Safari と cookie を分けて持つので、合言葉の無い URL から起動すると開けない。
     id は合言葉を含まない / にして、合言葉を変えても同じアプリとして扱われるようにする。
@@ -451,18 +814,21 @@ def manifest(token: str) -> dict:
                       for p, n in zip(APP_ICONS, (192, 512)) if APP_ICONS[p].is_file()]}
 
 
-def serve(root: Path, runs: list[dict], port: int) -> int:
+def serve(root: Path, runs: list[dict], port: int, runs_path: Path | None = None) -> int:
     """自分の PC の中（127.0.0.1）だけで開く。スマホへは Tailscale serve などで中継する。
     開くたびに置き場を読み直すので、調べものが増えても立て直さなくてよい"""
     import secrets
     from http.server import ThreadingHTTPServer
     token = os.environ.get("IMOZURU_SERVE_TOKEN")
-    # 固定の短い鍵は総当たりできるので、生成する鍵と同様に十分な長さを求める（2026-10-22 脆弱性レビュー）
+    # 固定の短い鍵や CRLF・セミコロン等のヘッダ破壊文字を拒否する（HTTP ヘッダ／Cookie／manifest 防御）
     if token is not None and len(token) < 16:
         print("IMOZURU_SERVE_TOKEN は16文字以上にしてください", file=sys.stderr)
         return 2
+    if token is not None and not SERVE_TOKEN_RE.fullmatch(token):
+        print("IMOZURU_SERVE_TOKEN は16〜128文字の英数字・ハイフン・アンダースコアにしてください", file=sys.stderr)
+        return 2
     token = token if token is not None else secrets.token_urlsafe(16)
-    server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(root, runs, token))
+    server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(root, runs, token, runs_path=runs_path))
     print(f"→ http://127.0.0.1:{port}/?k={token}", flush=True)
     print("この PC の中だけで開いている。スマホへは Tailscale serve で中継する（SKILL.md）。止めるときは Ctrl+C", flush=True)
     try:
@@ -479,11 +845,15 @@ def started_at(d: Path) -> float:
     2.2.0 より前の記録には時刻が無く、2.1.0 で始めて続きを取った調査はファイルの時刻のほうが早い"""
     logged = [t for f in load_jsonl(d / "fetch-log.jsonl") if (t := _epoch(f.get("at"))) is not None]
     times = []
-    try:
-        with os.scandir(d / "sources") as it:
-            times = [e.stat(follow_symlinks=False).st_mtime for e in it if e.is_file(follow_symlinks=False)]
-    except OSError:
-        pass
+    src_dir = d / "sources"
+    if not src_dir.is_symlink():
+        try:
+            with os.scandir(src_dir) as it:
+                # <名前>.pages.json は付属の索引で原文ではない（原文の開始時刻の目安に混ぜない）
+                times = [e.stat(follow_symlinks=False).st_mtime for e in it
+                         if e.is_file(follow_symlinks=False) and not _core.is_sidecar_index(e.name)]
+        except OSError:
+            pass
     times += logged
     if not times:
         for name in ("map.md", "log.md"):
@@ -508,30 +878,58 @@ def _epoch(at: object) -> float | None:
 
 def collect(root: Path, runs: list[dict]) -> list[dict]:
     topics = [topic_info(d, runs) for d in sorted(root.iterdir())
-              if not d.is_symlink() and d.is_dir() and SLUG.fullmatch(d.name)]
+              if not d.is_symlink() and d.is_dir() and d.name != INSIGHTS_DIRNAME and SLUG.fullmatch(d.name)]
     # 日付は日までしか無い。同じ日に始めた調査は、始めた時刻の新しい順に並べる
-    # （前は slug の逆順で、新しい調査が下に来ることがあった・2026-10-28 かしぇ）
+    # （前は slug の逆順で、新しい調査が下に来ることがあった・2026-10-28 ユーザーの指摘）
     started = {t["slug"]: started_at(root / t["slug"]) for t in topics}
     return sorted(topics, key=lambda t: (t["date"] or "0000", started[t["slug"]], t["slug"]), reverse=True)
 
 
 def main() -> int:
-    args = sys.argv[1:]
-    runs_path = out = None
-    if "--runs" in args:
-        i = args.index("--runs")
-        runs_path = Path(args[i + 1]).expanduser()
-        del args[i:i + 2]
-    if "--out" in args:
-        i = args.index("--out")
-        out = Path(args[i + 1]).expanduser()
-        del args[i:i + 2]
-    bundle = None
-    if "--bundle" in args:
-        i = args.index("--bundle")
-        bundle = Path(args[i + 1]).expanduser()
-        del args[i:i + 2]
-    root = Path(args[0] if args else "~/research").expanduser()
+    args = list(sys.argv[1:])
+    runs_path = out = bundle = None
+    dump = False
+    serve_port: int | None = None
+    positional: list[str] = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("--runs", "--out", "--bundle"):
+            if i + 1 >= len(args) or args[i + 1].startswith("--"):
+                print(f"{a} の後ろにパスを指定してください", file=sys.stderr)
+                return 2
+            val = Path(args[i + 1]).expanduser()
+            if a == "--runs":
+                runs_path = val
+            elif a == "--out":
+                out = val
+            else:
+                bundle = val
+            i += 2
+        elif a == "--dump":
+            dump = True
+            i += 1
+        elif a == "--serve":
+            if i + 1 < len(args) and re.fullmatch(r"[0-9]+", args[i + 1]):
+                port = int(args[i + 1])
+                if not (1 <= port <= 65535):
+                    print(f"ポート番号が範囲外: {port}", file=sys.stderr)
+                    return 2
+                serve_port = port
+                i += 2
+            else:
+                serve_port = 8765
+                i += 1
+        elif a.startswith("-"):
+            print(f"不明なオプション: {a}", file=sys.stderr)
+            return 2
+        else:
+            positional.append(a)
+            i += 1
+    if len(positional) > 1:
+        print(f"位置引数が多すぎます: {' '.join(positional)}", file=sys.stderr)
+        return 2
+    root = Path(positional[0] if positional else "~/research").expanduser()
     if not root.is_dir():
         print(f"調査の置き場が無い: {root}", file=sys.stderr)
         return 2
@@ -539,7 +937,7 @@ def main() -> int:
     for t in topics:
         if len(t["title"]) > TITLE_MAX:
             print(f"題が長い（{len(t['title'])}字・{TITLE_MAX}字まで）: {t['slug']}/map.md「{t['title']}」", file=sys.stderr)
-    if "--dump" in args:
+    if dump:
         for t in topics:
             print("\t".join(str(x) for x in (t["slug"], t["date"], t["rounds"], t["sources"], len(t["hosts"]),
                                              t["reason_class"], (t["run"] or {}).get("周", "-"),
@@ -551,16 +949,16 @@ def main() -> int:
         except (OSError, ValueError) as e:
             print(f"束を書き出せない: {e}", file=sys.stderr)
             return 2
-    if "--serve" in args:
-        i = args.index("--serve")
-        port = int(args[i + 1]) if i + 1 < len(args) and args[i + 1].isdigit() else 8765
-        return serve(root, load_runs(runs_path), port)
+    if serve_port is not None:
+        return serve(root, load_runs(runs_path), serve_port, runs_path=runs_path)
     out = out or root / "index.html"
+    out.parent.mkdir(parents=True, exist_ok=True)
     # 固定名では事前に置かれたリンクを踏む。同じディレクトリなら置換も一度で済む（2026-10-22 脆弱性レビュー）
     fd, tmp = tempfile.mkstemp(dir=out.parent, prefix="." + out.name + ".", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(render(topics, root))
+        os.chmod(tmp, 0o644)
         os.replace(tmp, out)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
@@ -573,8 +971,30 @@ LOGO = Path(__file__).resolve().parent.parent / "assets" / "logo.svg"
 SHOWN_HOSTS = 12
 
 LOGO_LIGHT = LOGO.with_name("logo-light.svg")
-# ホーム画面に追加したときのアイコン（ロゴの紋を胡桃材の地に置いた 180px 角）。make_textures.py が作る
+LOGO_IMOGUI = LOGO.with_name("logo-imogui.svg")
+LOGO_IMOGUI_LIGHT = LOGO.with_name("logo-imogui-light.svg")
+SYMBOL_LIGHT = LOGO.with_name("symbol-light.svg")
+SYMBOL_IMOGUI_LIGHT = LOGO.with_name("symbol-imogui-light.svg")
+# ホーム画面に追加したときのアイコン（ロゴの紋を胡桃材の地に置いた 180px 角）。tools/make_textures.py が作る
 ICON = LOGO.with_name("apple-touch-icon.png")
+
+
+def inline_svg(primary: Path, fallback_path: Path | None, fallback_html: str,
+               label: str | None = None, decorative: bool = False) -> str:
+    """同梱 SVG をページ内埋め込み用に読み込む。複数ロゴを並べる際の重複 id を外す。"""
+    src = primary if primary.is_file() else (fallback_path if fallback_path and fallback_path.is_file() else None)
+    if src is None:
+        return fallback_html
+    try:
+        text = src.read_text(encoding="utf-8").strip()
+    except OSError:
+        return fallback_html
+    text = re.sub(r'\sid="[^"]+"', "", text)
+    if decorative:
+        return text.replace("<svg ", '<svg aria-hidden="true" focusable="false" ', 1)
+    if label:
+        return text.replace("<svg ", f'<svg role="img" aria-label="{esc(label)}" ', 1)
+    return text
 
 # 色はすべて palette.py に置く。ここでは役割の名前（CSS の変数）だけを使う
 # IMOZURU_DASH_THEME は見た目を見比べるための開発用の切り替え。知らない値なら既定の 1 に戻す（起動の時点で落とさない）
@@ -603,7 +1023,7 @@ FEEDBACK_ICON = line_icon('<path d="M5 5h14a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-7l-4 
 PRINT_ICON = line_icon('<path d="M7 3h7l4 4v14H7z"/><path d="M14 3v4h4"/><path d="M12.5 10.5v6"/><path d="M10 14l2.5 2.5L15 14"/>')
 CLOSE_ICON = line_icon('<path d="M7 7l10 10M17 7L7 17"/>', 18)
 
-# アプリとして入れたときのアイコン（Chrome・Edge は 192px と 512px を求める）。ホーム画面のアイコンと同じ絵で、make_textures.py が作る
+# アプリとして入れたときのアイコン（Chrome・Edge は 192px と 512px を求める）。ホーム画面のアイコンと同じ絵で、tools/make_textures.py が作る
 APP_ICONS = {f"/icon-{n}.png": LOGO.with_name(f"icon-{n}.png") for n in (192, 512)}
 
 
@@ -619,7 +1039,7 @@ def imozuru_version() -> str:
 
 
 # 感想・要望を送る先。作者の Google フォームの「事前入力したリンク」を、仮の値（種類=不具合・評価=5・内容=BODY・版=VERSION・環境=ENV）を
-# 入れて取ったもの。項目の番号（entry.N）はこのリンクから読む。空ならボタンを出さない（2026-10-25 かしぇ「フォームに送る」）。
+# 入れて取ったもの。項目の番号（entry.N）はこのリンクから読む。空ならボタンを出さない（2026-10-25 ユーザーの指摘「フォームに送る」）。
 # 環境変数 IMOZURU_FEEDBACK_FORM で差し替えられ、off で消せる（フォークした人が自分のフォームへ向けるため）
 FEEDBACK_FORM = ("https://docs.google.com/forms/d/e/1FAIpQLScmjsJ363aHtpUVy6-cDxQ_OnwAcQE0hp7CjigMFG57c-OjJA/viewform?usp=pp_url"
                  "&entry.1218111923=%E4%B8%8D%E5%85%B7%E5%90%88&entry.860970375=5&entry.1447275214=BODY&entry.1226542421=VERSION&entry.1935341889=ENV")
@@ -646,12 +1066,12 @@ def feedback_form() -> dict | None:
 
 
 def cork_svg() -> str:
-    """コルクの粒を SVG のノイズで作り、地の色に掛け合わせるタイル（design-library knowledge/color/texture.md の「ノイズ＋照明」）。
+    """コルクの粒を SVG のノイズで作り、地の色に掛け合わせるタイル（ノイズと照明の組み合わせ）。
     光だけで凹凸を出すと、しわの寄った革か紙に見えた。コルクは明るさの違う粒がまだらに詰まり、小さな穴が点々とあるので、
     粗いノイズ（.16）を段に切って粒の明暗にし、細かいノイズ（.75）のまれな値だけを暗い穴にする。粒には弱い光で凹凸を足す。
     光の向きは札の影と揃えて左上（azimuth 235）。出力は黒の透けだけで、地の色は palette の cork が決める。
     はじめは灰色の絵を background-blend-mode で地に掛け合わせたが、iPhone の Safari では掛け合わせが効かず、
-    灰色がそのまま乗って地が白っぽく見えた（2026-10-22 かしぇ）。透けの絵を普通に重ねれば、掛け合わせに頼らずに済む"""
+    灰色がそのまま乗って地が白っぽく見えた（2026-10-22 ユーザーの指摘）。透けの絵を普通に重ねれば、掛け合わせに頼らずに済む"""
     gray ="1 0 0 0 0  1 0 0 0 0  1 0 0 0 0  0 0 0 0 1"
 
     def steps(values):
@@ -681,9 +1101,9 @@ def paper_svg() -> str:
             "<rect width='100%' height='100%' filter='url(#f)'/></svg>")
 
 
-# 質感の絵は make_textures.py が SVG から一度だけ描いた PNG（2倍の解像度）を埋め込む。
+# 質感の絵は tools/make_textures.py が SVG から一度だけ描いた PNG（2倍の解像度）を埋め込む。
 # SVG のフィルタのままだと、スマホで一覧を開くたびに本体が動き出す所でブラウザが絵を計算し直し、
-# 一瞬だけ質感の無い面が見えてチラついた（2026-10-22 かしぇ）。PNG が無いときだけ SVG をそのまま使う
+# 一瞬だけ質感の無い面が見えてチラついた（2026-10-22 ユーザーの指摘）。PNG が無いときだけ SVG をそのまま使う
 TEXTURES = {"cork": (LOGO.with_name("cork.png"), cork_svg, 240), "paper": (LOGO.with_name("paper.png"), paper_svg, 180)}
 
 
@@ -695,17 +1115,85 @@ def texture_url(name: str) -> str:
     return "url(\"data:image/svg+xml," + quote(svg(), safe="/:=' ") + "\")"
 
 
-# 本体の地はコルク板、グラフと詳細は象牙の台紙に載せる（2026-10-22 かしぇ「本体画面のグラデがダサい　テクスチャがほしい」
+# 本体の地はコルク板、グラフと詳細は象牙の台紙に載せる（2026-10-22 ユーザーの指摘「本体画面のグラデがダサい　テクスチャがほしい」
 # 「その上に地でグラフとかおいてるのもなんかな」→「コルク板＋象牙の台紙」）。上からの光のグラデーションはやめた
 CORK_CSS = f"""
 /* 一番外側は本文と同じ地で塗る。塗らないと枠が足した上下の余白に後ろの画面が透け、
-   頭の帯の色で塗ると本文の下に暗い帯が出た（2026-10-21 かしぇ「塗られるの回避出来てない」） */
+   頭の帯の色で塗ると本文の下に暗い帯が出た（2026-10-21 ユーザーの指摘「塗られるの回避出来てない」） */
 html{{background:var(--cork)}}
 body,main{{background-color:var(--cork);background-image:{texture_url("cork")};background-size:240px 240px;background-repeat:repeat}}
 /* 台紙の中は象牙の上の文字の色に切り替え、標本の色も台紙用の濃い組（p-）にする */
-.topic,.home .card{{--ink:var(--ivory-ink);--sub:var(--ivory-sub);--line:var(--ivory-line);
+.topic,.home .card,.home-map .card{{--ink:var(--ivory-ink);--sub:var(--ivory-sub);--line:var(--ivory-line);
 --r1:var(--p-r1);--r2:var(--p-r2);--r3:var(--p-r3);--r4:var(--p-r4);--bar:var(--p-bar);--src:var(--p-src)}}
-.home .card{{margin:0 0 28px;padding:24px 28px 18px}}
+.home .card,.home-map .card{{margin:0 0 28px;padding:24px 28px 18px}}
+/* imogui 棚のホーム（知識の地図）。imogui 棚を選んでいるときだけ 3 グラフの代わりに表示する */
+.home-map{{display:none}}
+body.shelf-imogui .home{{display:none}}
+body.shelf-imogui .home-map{{display:block}}
+body.js main:has(.topic.on) .home-map,body.js main:has(.docview.on) .home-map,main:has(.topic:target) .home-map{{display:none}}
+.home-map .card{{--c:var(--brass);padding-top:30px}}
+.map-head{{display:flex;align-items:baseline;justify-content:space-between;gap:10px;flex-wrap:wrap;padding-bottom:8px;border-bottom:1px solid var(--ivory-line);margin-bottom:8px}}
+.map-crumbs{{display:flex;align-items:baseline;gap:6px;flex-wrap:wrap;min-width:0}}
+.map-crumbs button{{border:0;background:none;padding:4px 0;min-height:28px;cursor:pointer;font-family:var(--head);font-size:14px;color:var(--ivory-sub);letter-spacing:.04em}}
+.map-crumbs button:hover{{color:var(--sumi);text-decoration:underline;text-underline-offset:3px}}
+.map-crumbs button[aria-current="location"]{{font-size:17px;font-weight:700;color:var(--sumi);cursor:default;text-decoration:none}}
+.map-crumbs button:focus-visible{{outline:2px solid var(--p-src);outline-offset:2px}}
+.map-crumbs .sep{{color:var(--ivory-sub);font-family:var(--latin)}}
+.map-stats{{display:flex;gap:14px;flex-wrap:wrap;align-items:baseline;font-size:13px;color:var(--ivory-sub)}}
+.map-stats b{{font-family:var(--latin);font-size:20px;font-weight:500;color:var(--sumi);font-variant-numeric:lining-nums tabular-nums;margin:0 2px 0 4px}}
+.map-stats .accent-n{{color:var(--amber-dark)}}
+.map-subbar{{display:flex;justify-content:space-between;align-items:center;gap:8px 14px;flex-wrap:wrap;margin:0 0 10px;font-size:13px;color:var(--ivory-ink)}}
+.map-legend-items{{display:flex;gap:12px;flex-wrap:wrap;color:var(--ivory-sub)}}
+.map-legend-items span{{display:inline-flex;align-items:center;gap:5px}}
+.map-stage{{position:relative;width:100%;height:410px;background:color-mix(in oklch,var(--ivory-hi) 62%,var(--ivory));border:1px solid var(--ivory-line);border-radius:2px;overflow:hidden}}
+svg.imogui-svg{{display:block;width:100%;height:100%;user-select:none}}
+.map-hover{{position:absolute;pointer-events:none;z-index:5;padding:4px 10px;border-radius:2px;background:var(--side-bg);color:var(--ivory-hi);
+ font-family:var(--head);font-size:13px;letter-spacing:.04em;white-space:nowrap;
+ box-shadow:0 4px 12px -4px {palette.mix("umbra", 70)};transform:translate(-50%,-100%)}}
+.map-hover[hidden]{{display:none}}
+.map-hover span{{font-family:var(--latin);font-size:13.5px;margin-left:6px;color:var(--ivory-line);font-variant-numeric:lining-nums tabular-nums}}
+.map-reset{{position:absolute;right:10px;bottom:8px;min-height:30px;border:1px solid var(--ivory-line);background:var(--ivory-hi);color:var(--sumi);padding:3px 10px;border-radius:2px;cursor:pointer;font-family:var(--head);font-size:13px;letter-spacing:.04em}}
+.map-reset:hover{{border-color:var(--sumi)}}
+.map-reset[hidden]{{display:none}}
+.map-reset:focus-visible{{outline:2px solid var(--p-src);outline-offset:2px}}
+.map-dot{{display:inline-block;width:7px;height:7px;border-radius:50%;flex:none}}
+.map-dot.accent{{background:var(--amber-dark)}}
+.map-dot.rel{{background:var(--p-src)}}
+.map-dot.dashed{{width:9px;height:9px;background:var(--ivory);border:1.5px dashed var(--ivory-sub)}}
+.map-detail-head{{display:flex;align-items:baseline;justify-content:space-between;gap:10px;flex-wrap:wrap;padding-bottom:8px;border-bottom:1px solid var(--ivory-line)}}
+.map-detail-head h2{{margin:0;font-family:var(--head);font-size:18px;font-weight:700;color:var(--sumi);overflow-wrap:anywhere}}
+.map-detail-head h2:focus{{outline:none}}
+.map-detail-head h2:focus-visible{{outline:2px solid var(--p-src);outline-offset:2px}}
+.map-detail-meta{{font-family:var(--latin);font-size:15.5px;color:var(--ivory-sub);font-variant-numeric:lining-nums tabular-nums}}
+.map-detail-desc{{margin:10px 0 12px;font-size:14.5px;color:var(--ivory-ink);max-width:64ch;line-height:1.7;overflow-wrap:anywhere}}
+.map-lifted-list{{display:grid;grid-template-columns:minmax(0,1fr);gap:8px;margin-bottom:12px}}
+.map-lifted-list[hidden]{{display:none}}
+.map-lifted-btn{{display:flex;align-items:baseline;justify-content:space-between;gap:10px;flex-wrap:wrap;width:100%;text-align:left;padding:9px 12px;
+ background:var(--ivory-hi);border:1px solid color-mix(in oklch,var(--amber-dark) 55%,var(--ivory-line));border-radius:2px;cursor:pointer;font:inherit;color:var(--sumi);transition:background .15s,border-color .15s}}
+.map-lifted-btn:hover{{background:color-mix(in oklch,var(--ivory-warm) 55%,var(--ivory-hi));border-color:var(--amber-dark)}}
+.map-lifted-btn:focus-visible{{outline:2px solid var(--p-src);outline-offset:2px}}
+.map-lifted-k{{font-family:var(--head);font-size:13px;color:var(--amber-dark);letter-spacing:.06em;margin-right:8px}}
+.map-lifted-t{{font-family:var(--head);font-size:15px;font-weight:700;color:var(--sumi);overflow-wrap:anywhere}}
+.map-lifted-m{{font-size:13px;color:var(--ivory-sub)}}
+.map-children{{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:0 18px;list-style:none;margin:0 0 14px;padding:0;border-top:1px solid var(--ivory-line)}}
+.map-children[hidden]{{display:none}}
+.map-children li{{border-bottom:1px solid color-mix(in oklch,var(--ivory-line) 75%,transparent);min-width:0}}
+.map-children button{{display:flex;justify-content:space-between;align-items:center;gap:8px;width:100%;min-height:38px;text-align:left;background:none;border:0;padding:6px 2px;font-family:var(--serif);font-size:14.5px;color:var(--sumi);cursor:pointer}}
+.map-children button:hover{{color:var(--amber-dark)}}
+.map-children button:focus-visible{{outline:2px solid var(--p-src);outline-offset:-2px}}
+.map-children .nm{{display:inline-flex;align-items:center;gap:6px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
+.map-children .nm span{{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
+.map-children .cnt{{font-family:var(--latin);font-size:15px;color:var(--ivory-sub);font-variant-numeric:lining-nums tabular-nums;flex:none}}
+.map-children li.map-more-row{{grid-column:1/-1;border-bottom:0}}
+.map-children button.map-more{{justify-content:center;color:var(--ivory-sub);font-family:var(--head);font-size:13.5px;letter-spacing:.04em}}
+.map-children button.map-more:hover{{color:var(--sumi)}}
+.map-detail-act{{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}}
+.home-map .btn.pri{{border-radius:3px;min-height:38px;padding:0 16px;background:var(--ivory-ink);border-color:var(--ivory-ink);color:var(--ivory-hi)}}
+.home-map .btn.pri:hover{{background:var(--sumi);border-color:var(--sumi)}}
+.home-map .btn.pri:focus-visible{{outline:2px solid var(--p-src);outline-offset:2px}}
+.map-detail-foot{{font-size:13px;color:var(--ivory-sub)}}
+@media (max-width:760px){{.home-map .card{{padding:30px 14px 14px}}.map-stage{{height:340px}}.map-children{{grid-template-columns:minmax(0,1fr)}}.map-children button{{min-height:44px;font-size:14px}}.map-reset,.map-crumbs button,.home-map .btn.pri{{min-height:44px}}}}
+@media (prefers-reduced-motion:reduce){{.map-lifted-btn{{transition:none}}}}
 .home .card>h3{{margin-top:0}}
 .home .card summary{{color:var(--ivory-sub)}}
 /* 総数の札。数字は欧文の EB Garamond で大きく、見出しと単位は小さく添える。2つの数は縦の線で分ける */
@@ -714,23 +1202,40 @@ body,main{{background-color:var(--cork);background-image:{texture_url("cork")};b
 .tally .plate-name{{margin:0 0 16px;padding-bottom:10px;border-bottom:1px solid var(--line);font-family:var(--head);
 font-size:13px;font-weight:500;letter-spacing:.24em;color:var(--sub)}}
 .plate-name span{{font-family:"EB Garamond",serif;font-size:15px;letter-spacing:.08em;margin-right:.3em}}
-.tally dl{{display:grid;grid-template-columns:1fr 1fr;margin:0}}
+.tally dl{{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));margin:0}}
 .tally dl>div+div{{border-left:1px solid var(--line);padding-left:28px}}
 .tally dt{{font-family:var(--head);font-size:15px;letter-spacing:.12em;color:var(--sub)}}
 .tally dd{{margin:4px 0 0;font-family:var(--head);font-size:16px;color:var(--sub)}}
 .tally b{{font-family:"EB Garamond",serif;font-weight:500;font-size:clamp(44px,5vw,64px);line-height:1;color:var(--ink);
 font-variant-numeric:lining-nums tabular-nums;margin-right:6px}}
-@media (max-width:760px){{.home .tally{{padding:14px 16px 14px}}.tally dl>div+div{{padding-left:16px}}.tally .plate-name{{margin-bottom:12px}}}}
-/* 一覧のスクロールバーは細くし、地の色に沈める。触れているときだけ少し明るくする（2026-10-22 かしぇ「ブラウザ標準のものを使っていてダサい」）。
-   一覧の端まで来たあとのスクロールは本文へ渡さない（同「本文側がスクロールされるバグ」） */
-aside{{overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:{palette.mix("sub", 30)} transparent}}
-aside:hover{{scrollbar-color:{palette.mix("sub", 60)} transparent}}
-aside::-webkit-scrollbar{{width:8px}}
-aside::-webkit-scrollbar-track{{background:transparent}}
-aside::-webkit-scrollbar-thumb{{background:{palette.mix("sub", 30)};border-radius:4px;border:2px solid transparent;background-clip:padding-box}}
+@media (max-width:760px){{.home .tally{{padding:14px 16px 14px}}.tally dl>div+div{{padding-left:12px}}.tally b{{font-size:clamp(28px,7.5vw,44px)}}.tally .plate-name{{margin-bottom:12px}}}}
+/* 本体（html・main）・一覧（aside）・象牙台紙内の表や小窓のスクロールバーをコルク板と台紙に馴染ませる。
+   Chromium 121+ は標準の scrollbar-width/color があると ::-webkit-scrollbar を無視するため、標準指定は Firefox 側（@supports not）へ分ける。
+   一覧の端まで来たあとのスクロールは本文へ渡さない（overscroll-behavior:contain） */
+aside{{overscroll-behavior:contain}}
+html::-webkit-scrollbar,main::-webkit-scrollbar{{width:10px;height:10px}}
+html::-webkit-scrollbar-track{{background:var(--cork)}}
+html::-webkit-scrollbar-corner{{background:var(--cork)}}
+main::-webkit-scrollbar-track,main::-webkit-scrollbar-corner,aside::-webkit-scrollbar-track,aside::-webkit-scrollbar-corner{{background:transparent}}
+html::-webkit-scrollbar-button,main::-webkit-scrollbar-button,aside::-webkit-scrollbar-button,.tablewrap::-webkit-scrollbar-button,dialog.dlg::-webkit-scrollbar-button{{display:none;width:0;height:0}}
+html::-webkit-scrollbar-thumb,main::-webkit-scrollbar-thumb{{background:{palette.mix("sub", 38)};border-radius:999px;border:2px solid transparent;background-clip:padding-box}}
+html::-webkit-scrollbar-thumb:hover,main::-webkit-scrollbar-thumb:hover{{background-color:color-mix(in oklch,var(--brass) 65%,var(--sub))}}
+html::-webkit-scrollbar-thumb:active,main::-webkit-scrollbar-thumb:active{{background-color:color-mix(in oklch,var(--brass) 85%,var(--ivory))}}
+aside::-webkit-scrollbar,.tablewrap::-webkit-scrollbar,dialog.dlg::-webkit-scrollbar{{width:8px;height:8px}}
+aside::-webkit-scrollbar-thumb{{background:{palette.mix("sub", 30)};border-radius:999px;border:2px solid transparent;background-clip:padding-box}}
 aside:hover::-webkit-scrollbar-thumb{{background-color:{palette.mix("sub", 60)}}}
+.tablewrap::-webkit-scrollbar-track,.tablewrap::-webkit-scrollbar-corner,dialog.dlg::-webkit-scrollbar-track,dialog.dlg::-webkit-scrollbar-corner{{background:transparent}}
+.tablewrap::-webkit-scrollbar-thumb,dialog.dlg::-webkit-scrollbar-thumb{{background:{palette.mix("ivory-sub", 32)};border-radius:999px;border:2px solid transparent;background-clip:padding-box}}
+.tablewrap::-webkit-scrollbar-thumb:hover,dialog.dlg::-webkit-scrollbar-thumb:hover{{background-color:{palette.mix("ivory-sub", 58)}}}
+@supports not selector(::-webkit-scrollbar){{
+ html{{scrollbar-width:thin;scrollbar-color:{palette.mix("sub", 45)} var(--cork)}}
+ main{{scrollbar-width:thin;scrollbar-color:{palette.mix("sub", 45)} transparent}}
+ aside{{scrollbar-width:thin;scrollbar-color:{palette.mix("sub", 30)} transparent}}
+ aside:hover{{scrollbar-color:{palette.mix("sub", 60)} transparent}}
+ .tablewrap,dialog.dlg{{scrollbar-width:thin;scrollbar-color:{palette.mix("ivory-sub", 38)} transparent}}
+}}
 /* 右上のボタンの列（アプリとして入れる・感想と要望を送る・ヘルプ）。列ごと画面の右上に固定し、スクロールしても見えるようにする
-   （2026-10-22 かしぇ「スクロールで隠れる位置にあるのよくない」）。入れる・送るはヘルプの隣に並べる（2026-10-25 かしぇ） */
+   （2026-10-22 ユーザーの指摘「スクロールで隠れる位置にあるのよくない」）。入れる・送るはヘルプの隣に並べる（2026-10-25 ユーザーの指摘） */
 .tools{{position:fixed;z-index:6;top:max(14px,env(safe-area-inset-top,0px));right:max(16px,env(safe-area-inset-right,0px));
 display:flex;gap:10px;transition:opacity .2s}}
 .tbtn{{position:relative;flex:none;width:40px;height:40px;padding:0;border:0;border-radius:50%;display:grid;place-items:center;text-decoration:none;cursor:pointer;
@@ -741,10 +1246,10 @@ transition:transform .15s}}
 .tbtn:active{{transform:scale(.94)}}
 .tbtn:focus-visible{{outline:2px solid var(--ivory);outline-offset:3px}}
 body.open .tools{{opacity:0;pointer-events:none}}
-@media (max-width:760px){{.home .card{{padding:18px 14px 14px}}
+@media (max-width:760px){{.home .card{{padding:30px 14px 14px}}
  /* スマホの本体は中でスクロールする箱。既定では地の模様が箱に貼りついて札だけが滑るので、模様も一緒に動かす（札はコルク板に留めた標本） */
  main{{background-attachment:local}}
- /* スマホでは帯と一緒に右へずらす。画面に残したまま薄くすると、帯から取り残されて見えた（2026-10-22 かしぇ「ヘルプボタンがズレてた」） */
+ /* スマホでは帯と一緒に右へずらす。画面に残したまま薄くすると、帯から取り残されて見えた（2026-10-22 ユーザーの指摘「ヘルプボタンがズレてた」） */
  .tools{{top:max(10px,env(safe-area-inset-top,0px));transform:translateX(var(--x,0px));transition:transform .25s cubic-bezier(.2,.8,.2,1)}}
  body.open .tools{{opacity:1}}
  body.dragging .tools{{transition:none}}}}
@@ -756,7 +1261,7 @@ body.open .tools{{opacity:0;pointer-events:none}}
   box-shadow:inset 0 0 0 1px var(--brass-dark),0 2px 4px {palette.mix("umbra", 60)}}}
  .grip:hover::after,body.dragging .grip::after{{filter:brightness(1.08)}}
 }}
-/* PC の文字の大きさ。スマホに合わせた小さな字（11〜13px）が、PC の距離では読みにくかった（2026-10-22 かしぇ）。
+/* PC の文字の大きさ。スマホに合わせた小さな字（11〜13px）が、PC の距離では読みにくかった（2026-10-22 ユーザーの指摘）。
    明朝の和文は細いので、補助の文字でも 13px を下限にし、本文は 17px に上げる */
 @media (min-width:761px){{
  body{{font-size:17px}}
@@ -784,7 +1289,7 @@ header .ttl{font-family:var(--head);font-weight:500;letter-spacing:.04em;font-si
 header .help{flex:none;width:30px;height:30px;border:1px solid var(--line);border-radius:50%;display:grid;place-items:center;color:var(--sub);text-decoration:none;font-size:.85rem}
 header .help:hover,header .help:focus-visible{color:var(--ink);border-color:var(--sub)}
 header .menu{display:none;position:relative;width:40px;height:40px;flex:none;border:1px solid var(--line);background:var(--card);border-radius:8px;padding:0;cursor:pointer}
-/* 2本線が開くと X に変わる（design-library の menu-cross-morph・makery: translateY＋rotate、0.2s ease-out） */
+/* 2本線が開くと X に変わる（translateY＋rotate、0.2s ease-out） */
 header .menu span,header .menu span::before{position:absolute;left:11px;width:18px;height:2px;border-radius:1px;background:var(--ink)}
 header .menu span{top:15px;transition:transform .2s ease-out}
 header .menu span::before{content:"";left:0;top:8px;transition:transform .2s ease-out}
@@ -833,7 +1338,7 @@ td.lbl{overflow-wrap:anywhere}
 .topic:target{display:block}
 main:has(.topic:target) .home{display:none}
 /* スクリプトが動くとき（body.js）は、出す札を # ではなく印（.on）で決める。iPhone の録画で、札を切り替えるときに
-   一瞬ホームが映った（2026-10-22 かしぇ）。# の書き換えの途中で、どの札も :target でないコマが描かれたと見ている。
+   一瞬ホームが映った（2026-10-22 ユーザーの指摘）。# の書き換えの途中で、どの札も :target でないコマが描かれたと見ている。
    印は # の書き換えと同じ処理の中で付け替えるので、札の無いコマが描かれない。スクリプトが動かないときは # のまま */
 body.js .topic:target{display:none}
 body.js .topic.on{display:block}
@@ -858,7 +1363,7 @@ body.dragging .dochud{transition:none}
  .docview iframe{position:absolute;left:0;right:0;top:calc(max(10px,env(safe-area-inset-top,0px)) + 51px);
   height:calc(100% - max(10px,env(safe-area-inset-top,0px)) - 51px)}}
 @media (min-width:761px){body.doc main{padding:0;height:100vh;overflow:hidden}body.doc .view{max-width:none}.docview iframe{height:100vh}}
-/* 文書の待ちと失敗の札（2026-10-25 かしぇ「詳細レポートとかで白い画面になるときに　読み込み中なのか　それとも鯖が立ってないのか判別つかない」）。
+/* 文書の待ちと失敗の札（2026-10-25 ユーザーの指摘「詳細レポートとかで白い画面になるときに　読み込み中なのか　それとも鯖が立ってないのか判別つかない」）。
    止まったサーバーの手前の Tailscale は 502 を中身なしで返し、枠は読み込み中と同じく白いままだった。
    枠の真ん中に詳細の札と同じ象牙の紙を1枚置き、待ちの文と、失敗したら理由と次の行動を出す。待ちと失敗の間は枠を透かし、
    前の文書や白い失敗の画面を見せない。札の位置は枠と同じで、スマホは頭の帯の下から（上の .docview iframe と同じ式） */
@@ -887,7 +1392,7 @@ body.dragging .dochud{transition:none}
 .docwait .bar[hidden],.docwait .acts[hidden]{display:none}
 /* 動きを減らす設定では、線を真ん中で止める。待ちであることは文で分かる */
 @media (prefers-reduced-motion:reduce){.docview iframe{transition:none}.docwait .in{animation:none}.docwait .bar::before{animation:none;left:34%}}
-/* 項目ごとに下へ細い罫を引いて、行の区切りを見せる（2026-10-22 かしぇ「区分けとかなく並べられてて読みづらい」）。
+/* 項目ごとに下へ細い罫を引いて、行の区切りを見せる（2026-10-22 ユーザーの指摘「区分けとかなく並べられてて読みづらい」）。
    罫が項目名と値の間で切れないよう、列の隙間は 0 にして項目名の右の余白で空ける */
 dl.facts{display:grid;grid-template-columns:minmax(0,9rem) minmax(0,1fr);gap:0;margin:8px 0}
 dl.facts dt,dl.facts dd{padding:9px 0;border-bottom:1px solid var(--line)}
@@ -910,17 +1415,17 @@ summary{cursor:pointer;color:var(--sub)}
 footer{color:var(--sub);font-size:.78rem;margin-top:48px;border-top:1px solid var(--line);padding-top:12px}
 @media (max-width:760px){
  .layout{grid-template-columns:minmax(0,1fr)}
-  /* Discord 型（takubase の OverlappingPanes に合わせた）。一覧は下に敷き、頭と本文が右へ退いて見せる */
+  /* 重ね合わせペイン型。一覧は下に敷き、頭と本文が右へ退いて見せる */
  /* 上下は画面の安全域（ノッチ・下のバー）の内側に合わせる。Artifact などの枠は :root に安全域ぶんの余白を足すので、
-    一覧だけ端まで伸びると本文より上下に大きく見えた（2026-10-21 かしぇ） */
+    一覧だけ端まで伸びると本文より上下に大きく見えた（2026-10-21 ユーザーの指摘） */
  /* 下端は画面の下まで伸ばす。本文は下の安全域の奥まで続くので、一覧だけ手前で切ると隙間に後ろの地が見えた */
  .side{position:fixed;left:0;top:env(safe-area-inset-top,0px);bottom:0;height:auto;align-self:stretch;width:84vw;z-index:0;border-right:none}
  /* グリッドの子なので、パソコン用の align-self:start が固定配置にも効き、中身の高さ（24px）まで縮んだ。伸ばす指定に戻す */
  header,main{position:relative;z-index:1;transform:translateX(var(--x,0px));transition:transform .25s cubic-bezier(.2,.8,.2,1),border-radius .25s cubic-bezier(.2,.8,.2,1)}
- /* 頭の帯は画面の上に固定する。流れのままだと、下へ読んだあと一覧を開くボタンまで戻らないといけなかった（2026-10-22 かしぇ）。
+ /* 頭の帯は画面の上に固定する。流れのままだと、下へ読んだあと一覧を開くボタンまで戻らないといけなかった（2026-10-22 ユーザーの指摘）。
     固定すると高さを取るので、ボタンと件数を1段に並べる。右端は固定した説明のボタンの分だけ空ける。
     重なりは本体の縁の影の板（.frame・4）より上の 5。板の内側の影が帯の左端にかかって暗くなり、帯の色がずれて見えた
-    （2026-10-22 かしぇ「ヘッダーは暗くならないようにしたい　色がずれるから」）。説明のボタン（6）はさらに上 */
+    （2026-10-22 ユーザーの指摘「ヘッダーは暗くならないようにしたい　色がずれるから」）。説明のボタン（6）はさらに上 */
  header{position:fixed;top:0;left:0;right:0;z-index:5;flex-wrap:nowrap;
   padding:max(10px,env(safe-area-inset-top,0px)) 68px 10px max(16px,env(safe-area-inset-left,0px))}
  /* 文書はスクロールさせず、本体を画面いっぱいの箱にして中でスクロールさせる（2026-10-22 レビュー: 両者の推奨）。
@@ -930,11 +1435,11 @@ footer{color:var(--sub);font-size:.78rem;margin-top:48px;border-top:1px solid va
     開いている間のスクロールは、本体を覆う暗い面（touch-action:none）が受け止める */
  /* 文書がずれる余地を残さない。iPhone の Safari は body の overflow:hidden では指のスクロールを止めず、
     外枠（.layout）の min-height（100vh はツールバーを畳んだ大きいほうの高さ）が見えている範囲より長いぶん、ページ全体が上へずれて
-    ロゴが切れ、下にコルクの帯が出た（2026-10-22 かしぇの実機スクショ）。body は開閉にかかわらず常に画面へ固定し、バウンドも止める */
+    ロゴが切れ、下にコルクの帯が出た（2026-10-22 ユーザーの実機スクショ）。body は開閉にかかわらず常に画面へ固定し、バウンドも止める */
  html,body{height:100%;overflow:hidden;overscroll-behavior:none}
  body{position:fixed;inset:0}
  .layout{min-height:0}
- /* 端を越えて弾ませない。弾むと箱の外の描かれていない所が黒く見えた（2026-10-22 かしぇ「黒い見切れ」）。
+ /* 端を越えて弾ませない。弾むと箱の外の描かれていない所が黒く見えた（2026-10-22 ユーザーの指摘「黒い見切れ」）。
     上端で下へ引いたときは、弾みの代わりに下の「引っぱって更新」を出す */
  main{position:fixed;inset:0;overflow-y:auto;overscroll-behavior:none}
  /* 引っぱって更新。--pull は本文を下げる量、--pp は進み具合（0〜1）。弧が描き上がると矢じりが付き、離せば読み込み直す */
@@ -954,30 +1459,30 @@ footer{color:var(--sub);font-size:.78rem;margin-top:48px;border-top:1px solid va
  body.ready .ptr{color:var(--brass-dark)}
  body.refreshing .ptr svg{animation:ptr-spin .8s linear infinite}
  @keyframes ptr-spin{to{rotate:360deg}}
- /* 角丸は開いている間ずっと付け、閉じるときだけ四角へ動かす。開くときに動かすと角が徐々に丸くなって見え（2026-10-21 かしぇ「ずっと角丸にできない？」）、
+ /* 角丸は開いている間ずっと付け、閉じるときだけ四角へ動かす。開くときに動かすと角が徐々に丸くなって見え（2026-10-21 ユーザーの指摘「ずっと角丸にできない？」）、
     閉じるときに一度に外すと戻った瞬間に角が切り替わって見えた（同「ダサい」）。遷移は行き先の状態の指定が使われるので、開いた側から border-radius を外す */
  body.open main,body.dragging main{border-radius:34px 0 0 34px;transition-property:transform}
  body.open header,body.dragging header{border-top-left-radius:34px;transition-property:transform}
  /* 縦にスクロールする要素には、その要素自身に pan-y を宣言する。ブラウザは触れた所から最寄りの
-    スクロールする祖先までしか touch-action を見ず、無いと横の操作をブラウザが取って中断する（takubase の規約） */
+    スクロールする祖先までしか touch-action を見ず、無いと横の操作をブラウザが取って中断する */
  html,body,header,main,aside,.tablewrap,pre{touch-action:pan-y}
  /* 表の箱は、はみ出していなくても横にスクロールする箱として扱われ、横の操作をブラウザが取った（20px で中断）。
     本当にはみ出す表だけスクリプトが横スクロールを戻し、そこから始めた操作は表に譲る */
  body.dragging header,body.dragging main,body.dragging .shade{transition:none}
  /* --p は開き具合（0〜1）。ドラッグ中はスクリプトが指の位置から入れ、暗い面と角丸がそれに合わせて濃くなる。
-    開いた瞬間に暗さが最大まで跳ぶと、動きが途切れて見えた（2026-10-21 かしぇ「一瞬で暗くなる」） */
+    開いた瞬間に暗さが最大まで跳ぶと、動きが途切れて見えた（2026-10-21 ユーザーの指摘「一瞬で暗くなる」） */
  body.open{--x:84vw;--p:1;overflow:hidden}
  body.collapsed .layout,.layout{grid-template-columns:minmax(0,1fr)}
  body.collapsed aside{visibility:inherit}
- /* 閉じている間は一覧を隠す。本文がページの下端で終わると、その下に一覧が透けて見えた（2026-10-21 かしぇ）。
+ /* 閉じている間は一覧を隠す。本文がページの下端で終わると、その下に一覧が透けて見えた（2026-10-21 ユーザーの指摘）。
     隠すのは閉じる動きが終わってから（遅らせないと、本体が戻る途中で一覧が消える） */
  .side{visibility:hidden;transition:visibility 0s .3s}
  body.open .side,body.dragging .side{visibility:visible;transition-delay:0s}
  /* 一覧の中身は、開くと奥から手前へ来る（少し小さく・ぼけて・薄い状態から、元の大きさでくっきり）。閉じると奥へ下がりながらぼける
-    （2026-10-22 かしぇ「奥からぼかしを解除しながら出てくる　退場時に奥にぼけていく」）。
+    （2026-10-22 ユーザーの指摘「奥からぼかしを解除しながら出てくる　退場時に奥にぼけていく」）。
     開き具合 --p（0〜1）につなぐので、指で引いている途中も同じ変化が途中まで進む。
     動かすのは中身の包み（.side-in）1つだけ。ロゴの帯と一覧を別々に縮めると、それぞれの中心へ寄ってばらばらに動いて見えた
-    （同日かしぇ「要素がばらついて縮小拡大しちゃう　全体をってことできない？」）。1つにまとめると、ぼかしの描き直しも1枚で済む。
+    （同日ユーザーの指摘「要素がばらついて縮小拡大しちゃう　全体をってことできない？」）。1つにまとめると、ぼかしの描き直しも1枚で済む。
     開くときは長め（0.34秒・減速）、閉じるときは短く（0.22秒・加速） */
  .side-in{opacity:var(--p,0);filter:blur(calc((1 - var(--p,0)) * 6px));transform:scale(calc(.94 + var(--p,0) * .06));transform-origin:30% 45%;
   transition:opacity .22s cubic-bezier(.4,0,1,1),filter .22s cubic-bezier(.4,0,1,1),transform .22s cubic-bezier(.4,0,1,1)}
@@ -985,7 +1490,7 @@ footer{color:var(--sub);font-size:.78rem;margin-top:48px;border-top:1px solid va
  body.dragging .side-in{transition:none}
  @media (prefers-reduced-motion:reduce){.side-in{filter:none;transform:none;transition:none}}
  .grip{display:none}
- .shade{display:block;position:fixed;inset:0;z-index:2;touch-action:none;background:rgba(72,36,4,.25);transform:translateX(var(--x,0px));transition:transform .25s cubic-bezier(.2,.8,.2,1),opacity .25s cubic-bezier(.2,.8,.2,1);opacity:var(--p,0);pointer-events:none;border:0;padding:0}
+ .shade{display:block;position:fixed;inset:0;z-index:2;touch-action:none;transform:translateX(var(--x,0px));transition:transform .25s cubic-bezier(.2,.8,.2,1),opacity .25s cubic-bezier(.2,.8,.2,1);opacity:var(--p,0);pointer-events:none;border:0;padding:0}
  body.open .shade,body.dragging .shade{pointer-events:auto}
  header .menu{display:inline-block}
  @media (prefers-reduced-motion:reduce){header .menu span,header .menu span::before{transition:none}}
@@ -996,15 +1501,46 @@ footer{color:var(--sub);font-size:.78rem;margin-top:48px;border-top:1px solid va
  dl.facts dt{padding-right:10px}
  main h2{font-size:1.15rem}
 }
-@media (prefers-reduced-motion:reduce){header,main,.shade,.view,.ptr{transition:none!important}body.refreshing .ptr svg{animation:none}}
+@media (prefers-reduced-motion:reduce){header,main,.shade,.view,.ptr,.tools,.frame,.dochud,.docprint{transition:none!important}body.refreshing .ptr svg{animation:none}}
 /* --- 標本箱（2026-10-21 協議: カードの一式をやめ、大胆さは詳細の紙面1か所に集める） --- */
-/* ロゴは一覧の頭に固定し、項目はその下へ流れて消える（2026-10-21 かしぇ「ロゴの下をぼけながらフェードアウト」）。
+/* ロゴは一覧の頭に固定し、項目はその下へ流れて消える（2026-10-21 ユーザーの指摘「ロゴの下をぼけながらフェードアウト」）。
    ロゴの面は一覧の上に重ね、背景のぼかしと地の色を下へ向けて薄くする。一覧はロゴの高さぶん下から始める */
-.brand{position:absolute;top:0;left:0;right:0;height:var(--brand-h);z-index:2;pointer-events:none;display:flex;flex-direction:column;align-items:flex-start;padding:18px 18px 0}
-/* ロゴの帯の下端のぼかしと薄れは外した。一覧がスクロールしていた頃、ロゴの下へ流れ込む項目を薄く見せるためのものだった。
-   ページ送りになって項目はロゴの下へ入らなくなり、薄れだけが一覧の先頭に影のようにかかった（2026-10-22 かしぇ「不要な影が一覧の先頭にかかってる」） */
+.brand{position:absolute;top:0;left:0;right:0;height:var(--brand-h);z-index:6;pointer-events:none;display:flex;flex-direction:column;align-items:flex-start;padding:16px 16px 0}
+/* 棚の切り替え（タブ帯を廃止し、左の現在ロゴ＋右端の相手ブランド円形印章ボタンの 1 行へ収める） */
+.brand-row{display:flex;align-items:center;justify-content:space-between;gap:10px;align-self:stretch;pointer-events:auto}
+.brand .home-link{position:relative;flex:1 1 auto;min-width:0;height:54px;display:block;border-radius:6px;pointer-events:auto}
+.brand .home-link:focus-visible{outline:2px solid var(--ivory);outline-offset:3px}
+.brand .home-link .lg{position:absolute;left:0;right:0;top:0;height:54px;max-width:100%;display:flex;align-items:center;
+ transition:opacity .22s cubic-bezier(.2,.8,.2,1),transform .22s cubic-bezier(.2,.8,.2,1)}
+.brand .home-link .lg svg{height:auto;max-height:52px;width:auto;max-width:100%;display:block}
+body:not(.js) .shelf-toggle,body:not(.js) .find,body:not(.js) .pager{display:none}
+.brand .home-link .lg[data-brand="imogui"]{opacity:0;transform:translateY(3px);pointer-events:none}
+body.shelf-imogui .brand .home-link .lg[data-brand="imozuru"]{opacity:0;transform:translateY(3px);pointer-events:none}
+body.shelf-imogui .brand .home-link .lg[data-brand="imogui"]{opacity:1;transform:none;pointer-events:auto}
+.shelf-toggle{position:relative;flex:none;width:44px;height:44px;padding:0;border-radius:50%;
+ border:1px solid color-mix(in oklch,var(--line) 95%,transparent);background:color-mix(in oklch,var(--glass) 5%,transparent);
+ color:var(--ink);cursor:pointer;display:grid;place-items:center;transition:border-color .18s,background .18s,transform .15s}
+.shelf-toggle:hover{background:color-mix(in oklch,var(--glass) 12%,transparent);border-color:var(--bar)}
+body.shelf-imogui .shelf-toggle:hover{border-color:var(--src)}
+.shelf-toggle:active{transform:scale(.94)}
+.shelf-toggle:focus-visible{outline:2px solid var(--ivory);outline-offset:2px}
+.shelf-toggle .ico{position:absolute;inset:0;display:grid;place-items:center;transition:opacity .2s,transform .2s}
+.shelf-toggle .ico svg{width:30px;height:30px;display:block;opacity:.88;transition:opacity .15s}
+.shelf-toggle:hover .ico svg{opacity:1}
+.shelf-toggle .ico[data-to="imozuru"]{opacity:0;transform:scale(.86);pointer-events:none}
+body.shelf-imogui .shelf-toggle .ico[data-to="imogui"]{opacity:0;transform:scale(.86);pointer-events:none}
+body.shelf-imogui .shelf-toggle .ico[data-to="imozuru"]{opacity:1;transform:none}
+.shelf-toggle .pip{position:absolute;right:-3px;bottom:-3px;width:18px;height:18px;border-radius:50%;background:var(--side-bg);
+ border:1.5px solid var(--bar);color:var(--ivory);font-size:10.5px;font-weight:700;line-height:1;display:grid;place-items:center;pointer-events:none;transition:border-color .18s}
+body.shelf-imogui .shelf-toggle .pip{border-color:var(--src)}
+@media (hover:hover) and (min-width:761px){.shelf-toggle::after{content:attr(data-tip);position:absolute;top:50%;left:calc(100% + 14px);z-index:6;white-space:nowrap;
+ padding:4px 10px;border-radius:6px;background:var(--side-bg);color:var(--ivory);border:1px solid var(--line);
+ font:500 13px/1.5 var(--head),serif;letter-spacing:.06em;box-shadow:0 4px 12px -4px color-mix(in oklch,var(--umbra) 70%,transparent);
+ opacity:0;transform:translate(-3px,-50%);transition:opacity .15s,transform .15s;pointer-events:none}
+ .shelf-toggle:hover::after,.shelf-toggle:focus-visible::after{opacity:1;transform:translate(0,-50%)}}
+@media (prefers-reduced-motion:reduce){.brand .home-link .lg,.shelf-toggle,.shelf-toggle .ico,.shelf-toggle .ico svg,.shelf-toggle .pip,.shelf-toggle::after{transition:none}.shelf-toggle:active{transform:none}}
 /* 一覧の検索。打つたびに一覧を絞る。iPhone は 16px 未満の入力欄に触れると画面を拡大するので、スマホでは 16px にする */
-.find{position:relative;display:flex;align-items:center;align-self:stretch;margin-top:12px;pointer-events:auto}
+.find{position:relative;display:flex;align-items:center;align-self:stretch;margin-top:10px;pointer-events:auto}
 .find .lens{position:absolute;left:11px;color:var(--sub);pointer-events:none}
 .find input{width:100%;height:38px;margin:0;padding:0 34px;border:1px solid var(--line);border-radius:8px;
 background:color-mix(in oklch,var(--glass) 6%,transparent);color:var(--ink);font:inherit;font-size:14.5px;-webkit-appearance:none;appearance:none}
@@ -1019,15 +1555,15 @@ background:color-mix(in oklch,var(--glass) 6%,transparent);color:var(--ink);font
 aside .hit{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:.74rem;line-height:1.5;color:var(--sub);margin-top:2px}
 aside .hit b{font-weight:600;color:var(--ink);margin-right:.6em}
 aside li.off{display:none}
-.find-none{margin:12px 10px 0 16px;color:var(--ink);font-size:.88rem}
-.find-none[hidden]{display:none}
-.find-none p{margin:0 0 4px}.find-none .where{color:var(--sub);font-size:.78rem}
-.find-none button{margin-top:10px;padding:6px 12px;border:1px solid var(--line);border-radius:8px;background:var(--card2);color:var(--ink);font:inherit;font-size:.82rem;cursor:pointer}
-.find-none button:focus-visible{outline:2px solid var(--src);outline-offset:2px}
+.find-none,.shelf-none{margin:12px 10px 0 16px;color:var(--ink);font-size:.88rem}
+.find-none[hidden],.shelf-none[hidden]{display:none}
+.find-none p,.shelf-none p{margin:0 0 4px}.find-none .where,.shelf-none .where{color:var(--sub);font-size:.78rem}
+.find-none button,.shelf-none button{margin-top:10px;padding:6px 12px;border:1px solid var(--line);border-radius:8px;background:var(--card2);color:var(--ink);font:inherit;font-size:.82rem;cursor:pointer}
+.find-none button:focus-visible,.shelf-none button:focus-visible{outline:2px solid var(--src);outline-offset:2px}
 /* 当たった文字の印。デジタル庁のデザインシステムの検索ハイライト（薄い地＋濃い縁）に合わせ、色は標本の琥珀から取る */
 aside mark{background:color-mix(in oklch,var(--bar) 30%,transparent);color:inherit;border-radius:2px;box-shadow:inset 0 -2px 0 color-mix(in oklch,var(--bar) 85%,transparent)}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
-/* ページ送り。一覧は画面に収まる分ずつ見せ、中ではスクロールさせない（2026-10-22 かしぇ「多くなってくると画面絶対重くなる」）。
+/* ページ送り。一覧は画面に収まる分ずつ見せ、中ではスクロールさせない（2026-10-22 ユーザーの指摘「多くなってくると画面絶対重くなる」）。
    PC は一覧の底に、上のロゴの帯と対になる帯を置いて横に並べる。スマホは開いた一覧の右に残る本体の帯へ、× の下に縦に並べる */
 .pager{display:flex;align-items:center;gap:6px;color:var(--sub);font-family:var(--latin);font-variant-numeric:lining-nums tabular-nums}
 .pager button{width:36px;height:36px;display:grid;place-items:center;padding:0;border:1px solid var(--line);border-radius:8px;background:var(--card2);color:var(--ink);cursor:pointer}
@@ -1057,42 +1593,38 @@ body.pg-one .pager{display:none}
  .pager.sp .rule{width:16px;height:1px;background:var(--sub)}
 }
 @media (prefers-reduced-motion:reduce){.pager.sp{transition:none}}
-.brand .home-link>svg{height:58px;width:auto;max-width:100%;pointer-events:auto}
-/* ロゴを押すとホームへ戻る（2026-10-22 かしぇ）。面は下の一覧を通すので、リンクだけ押せるようにする */
-.brand .home-link{pointer-events:auto;display:inline-flex;border-radius:6px}
-.brand .home-link:focus-visible{outline:2px solid var(--src);outline-offset:4px}
-.brand .ttl{font-family:var(--head);font-size:1.5rem;letter-spacing:.06em;display:block}
+.brand .ttl{font-family:var(--head);font-size:1.45rem;letter-spacing:.06em;display:block}
 aside{padding-top:calc(var(--brand-h) - 22px)}
 body.collapsed .brand{visibility:hidden}
 @media (max-width:760px){body.collapsed .brand{visibility:inherit}}
 /* スマホでは一覧の地を右へ 48px 延ばす。本体の角を丸く切った外側は一覧の幅より右にあり、
-   延ばさないとそこだけページの地の色が見えた（2026-10-21 かしぇ「角丸の部分の背景色がわかたれて」） */
+   延ばさないとそこだけページの地の色が見えた（2026-10-21 ユーザーの指摘「角丸の部分の背景色がわかたれて」） */
 @media (max-width:760px){.side{box-shadow:48px 0 0 var(--side-bg)}}
 /* head には、ホーム画面の中での見え方を変える指定（apple-mobile-web-app-capable・status-bar-style・theme-color）を置かない。
    2026-10-22 に時刻の帯の色を合わせようとして足したところ、ホーム画面から開くと下に帯が出て本体が下まで届かなくなった。
-   足す前は下まで伸びていた（かしぇ「サイドバー上部いじる前は下まで伸びてた」）ので、足したものを外して元に戻した。
+   足す前は下まで伸びていた（ユーザーの指摘「サイドバー上部いじる前は下まで伸びてた」）ので、足したものを外して元に戻した。
    ホーム画面のアイコンは追加したときの指定を覚えているらしく、指定を変えたら追加し直す。
    安全域があるとき（横向き・ブラウザの全画面）に備え、一覧は上端から敷き、ロゴは安全域の下に置く */
 @media (max-width:760px){.side{top:0;padding-top:env(safe-area-inset-top,0px)}}
 /* 中身の包み。一覧の地（.side）の内側いっぱいに置き、ロゴの帯の基準にする。安全域の分は .side の上の余白で下がる */
 .side-in{position:relative;height:100%}
 /* ホーム画面から開いたとき（body.app・スクリプトが付ける）だけの指定。ブラウザで開いたときの見た目は変えない
-   （2026-10-22 かしぇ「ブラウザで開いたときの見た目には影響しなくてほしくて」）。
+   （2026-10-22 ユーザーの指摘「ブラウザで開いたときの見た目には影響しなくてほしくて」）。
    判定は display-mode の媒体指定ではなく navigator.standalone で行う。iPhone の実機で display-mode:standalone が当たらなかった（同日のスクショ） */
 @media (max-width:760px){
  /* 一覧を時刻の帯の下へ沈んだ板に見せる。左端と上端は画面の端に付けたまま、左上をおよそ半径 47px（iPhone の画面の角と同じくらい）に丸め、
-    左と上の内側に、ほんの少しだけぼかした影を落とす（かしぇ「左上を角丸に」「沈み込むような段差」「左のラインってのはあくまで左端に接地」
+    左と上の内側に、ほんの少しだけぼかした影を落とす（ユーザーの指摘「左上を角丸に」「沈み込むような段差」「左のラインってのはあくまで左端に接地」
     「しずみこみはハードな影で描写するのみ」「ほんのちょっとだけぼかしいれて」）。
-    角の外にはページの地が見えるので、本体の頭の帯と同じ色にする（かしぇ「左上に出てるコルクは本体画面のヘッダーの色にする」）。
+    角の外にはページの地が見えるので、本体の頭の帯と同じ色にする（ユーザーの指摘「左上に出てるコルクは本体画面のヘッダーの色にする」）。
     角で中身（ロゴの帯の地）がはみ出さないよう、板の外へ出る中身は切る。右へ延ばした地（box-shadow）は切られない */
  :root:has(body.app),body.app{background:var(--paper2)}
  body.app .side{border-top-left-radius:47px;overflow:hidden}
  body.app .side::before{content:"";position:absolute;inset:0;z-index:3;border-radius:inherit;pointer-events:none;
   box-shadow:inset 6px 6px 3px color-mix(in oklch,var(--umbra) 85%,transparent)}
 }
-/* 一覧は頭の帯より一段暗い地に置く。本体と一覧の境が見分けやすくなる（2026-10-21 かしぇ「もっと暗い色に」） */
+/* 一覧は頭の帯より一段暗い地に置く。本体と一覧の境が見分けやすくなる（2026-10-21 ユーザーの指摘「もっと暗い色に」） */
 .side{background:var(--side-bg)}
-:root{--brand-h:172px;}
+:root{--brand-h:158px;}
 /* 折りたたみの中身は、高さと透明度を動かして開閉する（スクリプトが付ける） */
 details.more>.more-body{overflow:hidden}
 /* 折りたたみの三角は自前で描き、開閉に合わせて回す。閉じる動きの間（.closing）は、もう閉じた向きへ戻す */
@@ -1109,13 +1641,18 @@ a{color:var(--ink)}
 /* 一覧: カードをやめて、罫線で区切った密な目録。左端の太い帯が区切った理由の色＝色で探せる */
 aside ol{gap:0}
 aside a{background:none;border:0;border-radius:0;box-shadow:none;padding:9px 10px 9px 16px;position:relative}
-/* 区切りの罫線は途中から右へ薄れて消える（2026-10-21 かしぇ） */
+/* 区切りの罫線は途中から右へ薄れて消える（2026-10-21 ユーザーの指摘） */
 aside a::after{content:"";position:absolute;left:0;right:0;bottom:0;height:1px;background:linear-gradient(90deg,var(--line) 40%,transparent)}
 aside a::before{content:"";position:absolute;left:2px;top:9px;bottom:9px;width:5px;border-radius:3px;background:var(--c,transparent);box-shadow:0 0 8px -1px var(--c,transparent)}
 aside a.none::before{background:none;border:1px dashed var(--line);width:3px}
 aside a:hover,aside a:focus-visible{background:color-mix(in oklch,var(--glass) 5%,transparent)}
+aside a.cur{background:color-mix(in oklch,var(--glass) 9%,transparent)}
 aside .m .chip{border:0;background:none;padding:0;color:var(--sub)}
 aside .m .chip::before{display:none}
+aside .m .chip.stale{color:var(--bar);font-weight:600}
+aside .m .chip.cross{color:var(--src);font-weight:600}
+.topic .stale-note{color:var(--r3);margin:10px 0 0}
+.topic.cross{--c:var(--bar)}
 
 /* ホーム: 集計は箱に入れず、木の地に直接置く。見出しの書体と罫線で区切り、棒は太くして色の面積を増やす */
 .home .card{background:none;border:0;box-shadow:none;padding:0;margin:36px 0 44px}
@@ -1135,18 +1672,18 @@ thead th{border-bottom-color:var(--line)}
 
 /* 詳細とホームの札: コルク板にピンで留めた象牙色の紙。ページの中で一番明るい面＝大胆さはここだけ。
    紙の繊維は SVG のノイズを一度だけ絵にして敷く（スクロールのたびに計算させない）。
-   紙は板に貼り付いているので、大きくぼけた落ち影は付けない。前は板から浮いて見えた（2026-10-22 かしぇ「コルクにたいしてカードが浮いて影ついてるの意味わかんない」）。
+   紙は板に貼り付いているので、大きくぼけた落ち影は付けない。前は板から浮いて見えた（2026-10-22 ユーザーの指摘「コルクにたいしてカードが浮いて影ついてるの意味わかんない」）。
    影は、紙の縁が板に触れる所の細い影と、下の両角が少し反った所の影（::after）だけにする */
-.topic,.home .card{position:relative;background-color:var(--ivory);color:var(--ivory-ink);border-radius:3px;padding:30px 30px 24px;margin-top:8px;
+.topic,.home .card,.home-map .card{position:relative;background-color:var(--ivory);color:var(--ivory-ink);border-radius:3px;padding:30px 30px 24px;margin-top:8px;
 background-image:@@PAPER@@;
 box-shadow:0 1px 0 color-mix(in oklch,var(--glass) 50%,transparent) inset,0 0 0 1px color-mix(in oklch,var(--umbra) 16%,transparent),0 1px 2px color-mix(in oklch,var(--umbra) 45%,transparent)}
 /* ピンは上の真ん中に1本。頭は紙の内側に刺さっている位置に置き、右下へ小さな影を落とす。詳細は区切った理由の色、ホームの札は真鍮 */
-.home .card{--c:var(--brass)}
-.topic::before,.home .card::before{content:"";position:absolute;top:8px;left:50%;width:16px;height:16px;margin-left:-8px;border-radius:50%;z-index:1;
+.home .card,.home-map .card{--c:var(--brass)}
+.topic::before,.home .card::before,.home-map .card::before{content:"";position:absolute;top:8px;left:50%;width:16px;height:16px;margin-left:-8px;border-radius:50%;z-index:1;
 background:radial-gradient(circle at 35% 30%,color-mix(in oklch,var(--glass) 80%,transparent),var(--c,var(--ivory-sub)) 45%,var(--paper2) 100%);
 box-shadow:1px 2px 2px color-mix(in oklch,var(--umbra) 55%,transparent)}
 /* 下の両角が板から少し反った影。札のすぐ下に、左右の端だけ濃く、内側へ向けて消える細い帯を置く */
-.topic::after,.home .card::after{content:"";position:absolute;left:3px;right:3px;top:100%;height:9px;pointer-events:none;
+.topic::after,.home .card::after,.home-map .card::after{content:"";position:absolute;left:3px;right:3px;top:100%;height:9px;pointer-events:none;
 background:radial-gradient(farthest-side at 0 0,color-mix(in oklch,var(--umbra) 50%,transparent),transparent) left top/44px 9px no-repeat,
 radial-gradient(farthest-side at 100% 0,color-mix(in oklch,var(--umbra) 50%,transparent),transparent) right top/44px 9px no-repeat}
 .topic h2,.topic a{color:var(--ivory-ink)}
@@ -1165,7 +1702,7 @@ radial-gradient(farthest-side at 100% 0,color-mix(in oklch,var(--umbra) 50%,tran
 .guide p,.guide li{line-height:1.8}.guide table{font-size:.85rem}.topic.guide::before{display:none}
 /* 説明の節。流れの各段の下に、それが出る画面の項目を小さく添える。畳んだ中身は札の中で一段下げる */
 .guide .lead{font-size:1.06rem;margin:6px 0 4px}
-/* スキルのフローは段を1つずつ枠で囲み、番号を枠の左に置く（2026-10-22 かしぇ「一個ごとに囲って見やすくする」）。
+/* スキルのフローは段を1つずつ枠で囲み、番号を枠の左に置く（2026-10-22 ユーザーの指摘「一個ごとに囲って見やすくする」）。
    番号は SKILL.md の段と同じく0から数える */
 .guide ol.flow{list-style:none;padding:0;margin:12px 0 4px;counter-reset:step -1}
 .guide ol.flow li{counter-increment:step;display:grid;grid-template-columns:auto minmax(0,1fr);gap:12px;align-items:start;
@@ -1180,14 +1717,14 @@ radial-gradient(farthest-side at 100% 0,color-mix(in oklch,var(--umbra) 50%,tran
 .guide code{overflow-wrap:anywhere}
 /* 行き先を data-href へ移したリンクにも、押せる印の指の形を出す */
 a[data-href]{cursor:pointer}
-/* 右上のボタンは、パソコンでマウスを乗せると名前の札を下に出す（2026-10-22 かしぇ）。触る画面には乗せる動作が無いので出さない */
+/* 右上のボタンは、パソコンでマウスを乗せると名前の札を下に出す（2026-10-22 ユーザーの指摘）。触る画面には乗せる動作が無いので出さない */
 @media (hover:hover){.tbtn::after{content:attr(data-tip);position:absolute;top:calc(100% + 8px);right:0;white-space:nowrap;
- padding:4px 10px;border-radius:6px;background:var(--side-bg);color:var(--ivory);font:500 12.5px/1.5 var(--head),serif;letter-spacing:.08em;
+ padding:4px 10px;border-radius:6px;background:var(--side-bg);color:var(--ivory);font:500 13px/1.5 var(--head),serif;letter-spacing:.08em;
  box-shadow:0 4px 12px -4px color-mix(in oklch,var(--umbra) 70%,transparent);opacity:0;transform:translateY(-3px);
  transition:opacity .15s,transform .15s;pointer-events:none}
  .tbtn:hover::after,.tbtn:focus-visible::after{opacity:1;transform:none}}
-/* アプリとして入れる帯。急ぎの知らせではないので、フォーカスは奪わず、見出しつきの区画として画面の下に出す
-   （design-library parts/alert.md「静的に置く枠は見出しを付けて region」）。閉じたら二度と出さない（右上のボタンは残る）。
+/* アプリとして入れる帯。急ぎの知らせではないため、フォーカスは奪わず、見出しつきの区画（region）として画面の下に出す。
+   閉じたら二度と出さない（右上のボタンは残る）。
    文書を読んでいる間とスマホで一覧を開いている間は、左下のボタンや一覧に重ならないよう出さない */
 .inst-bar{position:fixed;z-index:7;left:max(16px,env(safe-area-inset-left,0px));right:max(16px,env(safe-area-inset-right,0px));
  bottom:max(16px,env(safe-area-inset-bottom,0px));margin-inline:auto;max-width:34rem;display:flex;align-items:center;gap:12px;
@@ -1200,15 +1737,15 @@ a[data-href]{cursor:pointer}
 .inst-bar p{margin:0;font-size:.8rem;line-height:1.55;color:var(--ivory-sub)}
 .inst-bar .x{flex:none;width:36px;height:36px;padding:0;border:0;border-radius:50%;display:grid;place-items:center;background:none;color:var(--ivory-sub);cursor:pointer}
 .inst-bar .x:hover{color:var(--ivory-ink)}
-.inst-bar .x:focus-visible{outline:2px solid var(--beni);outline-offset:1px}
+.inst-bar .x:focus-visible{outline:2px solid var(--p-src);outline-offset:1px}
 /* 押せる面のボタン。主の操作は胡桃材の地に象牙の字、そのほかは線だけ */
 .btn{flex:none;min-height:40px;padding:0 18px;border-radius:99px;border:1px solid var(--ivory-line);background:transparent;color:var(--ivory-ink);
  font:600 .92rem/1 var(--head),serif;letter-spacing:.06em;cursor:pointer;transition:transform .15s}
 .btn.pri{background:var(--side-bg);border-color:var(--side-bg);color:var(--ivory)}
 .btn:active{transform:scale(.96)}
-.btn:focus-visible{outline:2px solid var(--beni);outline-offset:2px}
-/* 小窓（感想と要望・アプリとして入れる手順）。標準の dialog を使い、背後を操作できなくする・Esc で閉じる・中でフォーカスを回すのはブラウザに任せる
-   （parts/modal.md の解剖・APG）。見た目は詳細の札と同じ象牙の紙 */
+.btn:focus-visible{outline:2px solid var(--p-src);outline-offset:2px}
+/* 小窓（感想と要望・アプリとして入れる手順）。標準の dialog を使い、背後を操作できなくする・Esc で閉じる・中でフォーカスを回すのはブラウザに任せる。
+   見た目は詳細の札と同じ象牙の紙 */
 dialog.dlg{width:min(31rem,calc(100vw - 32px));max-height:calc(100dvh - 48px);padding:0;border:0;border-radius:10px;overflow:auto;overscroll-behavior:contain;
  background-color:var(--ivory);background-image:@@PAPER@@;color:var(--ivory-ink);
  box-shadow:0 0 0 1px var(--ivory-line),0 24px 60px -20px color-mix(in oklch,var(--umbra) 90%,transparent)}
@@ -1218,7 +1755,7 @@ dialog.dlg::backdrop{background:color-mix(in oklch,var(--umbra) 55%,transparent)
 .dlg .lead{margin:0 0 16px;font-size:.88rem;color:var(--ivory-sub)}
 .dlg .x{position:absolute;top:12px;right:12px;width:40px;height:40px;padding:0;border:0;border-radius:50%;display:grid;place-items:center;background:none;color:var(--ivory-sub);cursor:pointer}
 .dlg .x:hover{color:var(--ivory-ink)}
-.dlg .x:focus-visible{outline:2px solid var(--beni);outline-offset:1px}
+.dlg .x:focus-visible{outline:2px solid var(--p-src);outline-offset:1px}
 .dlg fieldset{border:0;padding:0;margin:0 0 16px;min-width:0}
 .dlg legend,.dlg .lbl{padding:0;margin-bottom:6px;font:600 .9rem/1.5 var(--head),serif;letter-spacing:.04em}
 .dlg legend small,.dlg .lbl small{font:400 .78rem var(--serif);color:var(--ivory-sub);margin-left:.4em}
@@ -1229,15 +1766,15 @@ dialog.dlg::backdrop{background:color-mix(in oklch,var(--umbra) 55%,transparent)
  transition:background-color .15s,border-color .15s,color .15s,transform .12s}
 .chips input:checked+span{background:var(--side-bg);border-color:var(--side-bg);color:var(--ivory)}
 /* iPhone は押した要素の箱に半透明の黒を一瞬かぶせる。札の上に重ねた四角い入力欄にそれが出て、丸い札に黒い四角が見えた
-   （2026-10-25 かしぇ「種類　評価選択するときのアニメの挙動がなんか変（黒いシカクが一瞬出る）」）。
+   （2026-10-25 ユーザーの指摘「種類　評価選択するときのアニメの挙動がなんか変（黒いシカクが一瞬出る）」）。
    小窓と帯の中ではそれを消し、押した反応は札が少し縮む動きで出す */
 dialog.dlg *,.inst-bar *{-webkit-tap-highlight-color:transparent}
 .chips input:active+span{transform:scale(.95)}
 @media (prefers-reduced-motion:reduce){.chips span{transition:none}.chips input:active+span{transform:none}}
-.chips input:focus-visible+span{outline:2px solid var(--beni);outline-offset:2px}
+.chips input:focus-visible+span{outline:2px solid var(--p-src);outline-offset:2px}
 .dlg textarea{display:block;width:100%;min-height:8.5rem;resize:vertical;padding:10px 12px;border:1px solid var(--ivory-line);border-radius:8px;
  background:color-mix(in oklch,var(--glass) 30%,transparent);color:var(--ivory-ink);font:16px/1.7 var(--serif)}
-.dlg textarea:focus-visible{outline:2px solid var(--beni);outline-offset:1px}
+.dlg textarea:focus-visible{outline:2px solid var(--p-src);outline-offset:1px}
 .dlg .what{margin:12px 0 0;font-size:.8rem;line-height:1.6;color:var(--ivory-sub)}
 .dlg .acts{display:flex;justify-content:flex-end;gap:10px;margin-top:18px}
 .dlg .done{display:none}
@@ -1254,12 +1791,13 @@ body.dragging .docprint{transition:none}
 @media (min-width:761px){body.doc .docprint{left:calc(var(--side,18rem) + 74px)}body.doc.collapsed .docprint{left:74px}}
 @media (max-width:760px){.inst-bar{gap:10px;padding:10px 8px 10px 12px}.inst-bar .ic{display:none}}
 /* ダッシュボードの画面ごと刷られたとき（ブラウザの印刷を直接使ったときなど）は、一覧・ボタン・帯・地の質感を刷らない
-   （2026-10-25 かしぇ「pdf印刷の時　文字以外の余計な要素がついてくる」） */
+   （2026-10-25 ユーザーの指摘「pdf印刷の時　文字以外の余計な要素がついてくる」） */
 @media print{
- html,body,main{background:none!important}
- .side,header,.tools,.inst-bar,.docwait,.imz-hud,body.doc .dochud,body.doc .docprint,.ptr,.grip,.shade,.frame,.pager{display:none!important}
+ html,body,main{position:static!important;height:auto!important;overflow:visible!important;inset:auto!important;transform:none!important;background:none!important;padding:0!important}
+ .side,header,.tools,.inst-bar,.docwait,.imz-hud,body.doc .dochud,body.doc .docprint,.ptr,.grip,.shade,.frame,.pager,.map-reset,.map-hover,#imogui-hint,.map-detail-act{display:none!important}
+ .topic::before,.topic::after,.home .card::before,.home .card::after,.home-map .card::before,.home-map .card::after{display:none!important}
+ .topic,.home .card,.home-map .card{background-image:none!important;box-shadow:none!important}
  .layout{display:block!important}
- body.doc main{height:auto!important;overflow:visible!important;padding:0!important}
 }
 /* 画面の図。スマホの図は紙の幅いっぱいでも 340px まで（PC で大きく出しすぎない）。番号の丸は絵の中の印と同じ紅紫 */
 .guide figure.shot{margin:14px 0 18px}.guide figure.shot img{display:block;width:auto;max-width:min(100%,560px);max-height:560px;height:auto;border-radius:8px;
@@ -1274,9 +1812,9 @@ body.dragging .docprint{transition:none}
 .grip::before{border-color:var(--sub)}
 header .menu{background:var(--card2);border-color:var(--line)}
 .shade{background:color-mix(in oklch,var(--umbra) 38%,transparent)!important}
-/* 暗い面も本体と同じ角丸にする。四角のままだと、丸く切った角の外の一覧まで暗くなった（2026-10-21 かしぇ「影が角丸の外にもない？」） */
+/* 暗い面も本体と同じ角丸にする。四角のままだと、丸く切った角の外の一覧まで暗くなった（2026-10-21 ユーザーの指摘「影が角丸の外にもない？」） */
 @media (max-width:760px){.shade{border-radius:34px 0 0 34px}}
-/* 一覧を開くと、退いた本体の四隅をスマホの画面と同じ角丸に見せる（2026-10-21 かしぇ）。
+/* 一覧を開くと、退いた本体の四隅をスマホの画面と同じ角丸に見せる（2026-10-21 ユーザーの指摘）。
    角は頭と本文の border-radius で丸く切り、外側には後ろの一覧がそのまま見える。
    この面は角丸に沿った内側の影だけを持つ。本体と一緒に動く */
 .frame{display:none}
@@ -1285,19 +1823,20 @@ header .menu{background:var(--card2);border-color:var(--line)}
 @media (max-width:760px){
  .frame{display:block;position:fixed;inset:0;z-index:4;pointer-events:none;opacity:0;transform:translateX(var(--x,0px));
  transition:transform .25s cubic-bezier(.2,.8,.2,1),opacity .25s cubic-bezier(.2,.8,.2,1);border-radius:34px 0 0 34px;
- /* 角の外側を色で塗ると、その下の一覧の文字が隠れた（2026-10-21 かしぇ「そっちこそ透けて欲しい」）。
-    外へ広がる輪は、一覧の上にはみ出して縁取りに見えた。影は内側だけにする（かしぇ「いい感じだった影」） */
+ /* 角の外側を色で塗ると、その下の一覧の文字が隠れた（2026-10-21 ユーザーの指摘「そっちこそ透けて欲しい」）。
+    外へ広がる輪は、一覧の上にはみ出して縁取りに見えた。影は内側だけにする（ユーザーの指摘「いい感じだった影」） */
  box-shadow:inset 14px 0 22px -14px color-mix(in oklch,var(--umbra) 90%,transparent)}
- /* 角丸と影は引き始めから出しきる。引いた距離に合わせて出すと、角が徐々に丸くなるように見えた（2026-10-21 かしぇ「ずっと角丸にできない？」） */
+ /* 角丸と影は引き始めから出しきる。引いた距離に合わせて出すと、角が徐々に丸くなるように見えた（2026-10-21 ユーザーの指摘「ずっと角丸にできない？」） */
  body.open .frame,body.dragging .frame{opacity:1}
  body.dragging .frame{transition:none}
 }
 @media (max-width:760px){.topic{padding:24px 16px 18px}.topic h2{font-size:1.05rem;font-weight:600;line-height:1.55}}
 /* PC では一覧を画面の上端から下端まで通し、頭の帯は出さない（中身の一覧を開くボタンはスマホだけ）。説明のボタンは画面の右上に固定する。
    帯を全幅に渡すと、一覧のロゴの上に何も無い段ができた。本文の地は右端まで敷き、読む幅だけ .view で絞って中央に置く
-   （main に最大幅を付けると、その右に別の地が縦の帯になって見えた・2026-10-22 かしぇ「PC 側の UI が終わってる」） */
+   （main に最大幅を付けると、その右に別の地が縦の帯になって見えた・2026-10-22 ユーザーの指摘「PC 側の UI が終わってる」） */
 @media (min-width:761px){
  header{display:none}
+ .side{z-index:4}
  .layout{min-height:100vh}
  main{max-width:none;padding:74px 28px 64px 24px}
  .view{max-width:60rem;margin-inline:auto}
@@ -1329,11 +1868,11 @@ DOC_STATES = {
 
 
 # 一覧の開閉。広い画面は一覧の右端のつまみをドラッグして幅を変える・畳む（押すだけでも開閉）。
-# 狭い画面は takubase の OverlappingPanes（Discord 型）に合わせ、本文のどこでも横にスワイプして開閉する:
+# 狭い画面は重ね合わせペイン型（Discord 型）に合わせ、本文のどこでも横にスワイプして開閉する:
 #  - 指が 15px 動くまでは何もせず、縦の動きが横の 1.5 倍以上なら縦スクロールに任せる（軸のロック）
 #  - 画面の左右 24px から始めた操作は受けない（iOS の「戻る」スワイプに譲る）
 #  - 0.3px/ms 以上で払えば向きで決め、ゆっくりなら動き始めから 72px で開閉を切り替える
-#    （「半分以上」で決めると 84% 幅の一覧は大きく動かさないと開かない。takubase で実際に戻りが起きた）
+#    （「半分以上」で決めると 84% 幅の一覧は大きく動かさないと開かない）
 #  - 開くと履歴を1つ積み、端末の戻るで閉じる。開いている間は本文に暗い面をかけ、押すと閉じる
 # 幅と開閉は localStorage に覚える。スクリプトが動かなくても一覧は CSS だけで出ている
 SIDE_JS = """(function(){var b=document.body,s=document.getElementById('side'),g=s.querySelector('.grip'),
@@ -1347,7 +1886,7 @@ var mb=document.querySelector('header .menu'),mn=document.querySelector('main');
 // スマホでは本体が画面いっぱいの箱で、その中がスクロールする。開閉は class を付け替えるだけで、スクロール位置にも角にも触れない
 // （角丸と動きは CSS。前の body の固定と clip-path の切り抜きは、iPhone で閉じた直後に黒い帯を出した）
 // 一覧を開くと履歴を1つ積み、閉じると戻る。iPhone は履歴を戻ったとき、#t-… の札の位置まで本体を自分でスクロールし直し、
-// どこまで読んでいても同じ位置へ飛んだ（2026-10-22 かしぇ「サイドバーから復帰するときのスクロール位置が固定されちゃってて　そこにすっとぶ」）。
+// どこまで読んでいても同じ位置へ飛んだ（2026-10-22 ユーザーの指摘「サイドバーから復帰するときのスクロール位置が固定されちゃってて　そこにすっとぶ」）。
 // ブラウザの位置の復元を止め、開いたときの読む位置を覚えておき、同じ札のまま閉じたらそこへ戻す。
 // 戻る操作の popstate はあとから届くので、閉じた直後の popstate でも戻し、さらに2コマ後にもう一度戻す
 try{history.scrollRestoration='manual'}catch(x){}
@@ -1376,22 +1915,22 @@ document.querySelector('header .menu').addEventListener('click',function(){setOp
 document.querySelector('.shade').addEventListener('click',function(e){if(e.detail>0&&e.timeStamp-endAt<250)return;setOpen(false)});
 // 画面の切り替え（ホーム・各調査・説明）は、どれも同じ1枚の中の節を出し分ける。# に合わせて show() が節に印（.on）を付ける。ページの読み込みは起きない。
 // 動きは1種類にそろえる: 本文（.view）だけを短く薄くしてから差し替え、先頭へ戻して、上から留まるように出す。
-// ページ全体の重ね合わせ（View Transitions）は、一覧が戻る動きと重なって変に見えたのでやめた（2026-10-21 かしぇ）
+// ページ全体の重ね合わせ（View Transitions）は、一覧が戻る動きと重なって変に見えたのでやめた（2026-10-21 ユーザーの指摘）
 var vw=document.querySelector('.view'),RM=matchMedia('(prefers-reduced-motion:reduce)').matches,busy=null,ours=false;
 function top0(){if(m.matches)mn.scrollTop=0;else scrollTo(0,0)}
 function enter(){if(!RM&&vw.animate)vw.animate([{opacity:0,transform:'translateY(-8px)'},{opacity:1,transform:'none'}],{duration:240,easing:'cubic-bezier(.2,.8,.2,1)'})}
 // 出す札に印（.on）を付ける。# の書き換えと同じ処理の中で呼び、札の無いコマを描かせない
-// #doc/<調査>/<文書> は、文書を本体の枠（iframe）に開く。ヘッダーと一覧を残したまま読める（2026-10-22 かしぇ「ヘッダーとサイドバー外して　戻るHUD入れる意味ある？」）。
+// #doc/<調査>/<文書> は、文書を本体の枠（iframe）に開く。ヘッダーと一覧を残したまま読める（2026-10-22 ユーザーの指摘「ヘッダーとサイドバー外して　戻るHUD入れる意味ある？」）。
 // 開ける文書は、詳細の札の文書のボタン（data-doc）に在るものだけ。窓口（http）のときは ?embed=1 で戻るボタンを外してもらう
 // 枠の中身を差し替えるときは location.replace で読む。src を書き換えると履歴が1つ積まれ、端末の戻るで枠の中だけが戻った
 var dv=document.getElementById('docview'),fr=dv.querySelector('iframe'),cur='';
 // 文書の待ちと失敗の札。枠が白いままだと、読み込み中とサーバーの停止が見分けられなかった（2026-10-25）。
-// 0.8秒たっても読み終わらなければ待ちの札を出す（1秒未満の待ちに表示は要らない・design-library animations/loading-family.md）。
+// 0.8秒たっても読み終わらなければ待ちの札を出す（1秒未満の待ちに表示は不要）。
 // 読み終わったら枠の中身を見て、HTML の文書が入っていなければ失敗とする。窓口の 403・404 は文字だけのページ、
 // 手前の Tailscale は止まったサーバーの代わりに中身の無い 502、つながらなければブラウザの失敗の画面で、どれも文書ではない。
 // 理由は同じ URL を問い合わせ直して状態の番号で分ける。WebKit はつながらなかった枠に load を出さず、待ちの札のまま止まったので、
 // 3秒たっても読み終わらなければ窓口の manifest に黙って問い合わせ、届かなければその時点で失敗の札にする（動いていれば文は替えない）。
-// 10秒たっても読み終わらなければ文を替えて、もう一度確かめる（10秒を超える待ちは様子を伝える・同じ loading-family.md の Nielsen 1993）。
+// 10秒たっても読み終わらなければ文を替えて、もう一度確認する（10秒を超える待ちは様子を伝える・Nielsen 1993）。
 // 問い合わせは窓口（--serve）で開いたときだけ行う。
 // 束をほかの置き場に載せたページでは CSP が問い合わせを止めるので、理由を分けずに読み直しだけを出す
 var dw=document.getElementById('docwait'),dwn=dw.querySelector('.nm'),dwh=dw.querySelector('h2'),dwl=dw.querySelector('.lead'),
@@ -1411,43 +1950,57 @@ fetch(url,{cache:'no-store',credentials:'same-origin',signal:c?c.signal:undefine
 if(q!==dwq||mode!=='fail'&&(!dwp||dwf))return;
 var k=st===0?(dwloc?'local':'nonet'):st===403?'forbidden':st===404?'missing':st>=500?'down':mode==='fail'?'other':'alive';
 if(k!=='alive')dwfail(k);else if(mode==='slow')dwset(k)})}
-function dwgo(u,doc){var a=document.querySelector('a[data-doc="'+CSS.escape(doc)+'"]'),t=document.getElementById('t-'+doc.split('/')[0]),h=t&&t.querySelector('h2'),q=++dwq;
+function dwgo(u,doc){var a=document.querySelector('a[data-doc="'+CSS.escape(doc)+'"]'),
+p=doc.split('/'),tid=p[0]==='insights'&&p[1]?'i-'+p[1]:'t-'+p[0],t=document.getElementById(tid),h=t&&t.querySelector('h2'),q=++dwq;
 dwlb=a?a.textContent:'文書';dwn.textContent=h?h.textContent:'';
 dwstop();dwp=true;dwf=false;dw.hidden=true;dv.classList.remove('fail');dv.classList.add('pend');
 dwt1=setTimeout(function(){if(q===dwq&&dwp)dwset('wait')},800);
 dwt3=setTimeout(function(){if(q===dwq&&dwp&&dwprb)dwask(q,'manifest.webmanifest','quiet')},3000);
 dwt2=setTimeout(function(){if(q!==dwq||!dwp||dwf)return;dwset('slow');if(dwprb)dwask(q,'manifest.webmanifest','slow')},10000);
-try{if(cur)fr.contentWindow.location.replace(u);else fr.src=u}catch(x){fr.src=u}cur=u}
+try{if(cur)fr.contentWindow.location.replace(u);else fr.src=u}catch(x){fr.src=u}fr.setAttribute('data-cur',u);cur=u}
 // Safari は枠を置いたときの about:blank でも load を出すので、読み込みを頼んだあと（dwp）だけ見る。
 // ファイルを直接開いたページは枠の中を読めないので、読み終わったら成功とする
 fr.addEventListener('load',function(){if(!dwp)return;dwp=false;var d=null,q=dwq;try{d=fr.contentDocument}catch(x){}
 if(!dwweb||d&&d.contentType==='text/html'&&d.body&&d.body.firstElementChild){dwstop();dwf=false;dv.classList.remove('pend','fail');dw.hidden=true;return}
 if(!dwprb){dwfail('other');return}
 dwstop();if(!dw.hidden)dwset('check');else dwt1=setTimeout(function(){if(q===dwq&&!dwf)dwset('check')},400);dwask(q,cur,'fail')});
+function dec(s){try{return decodeURIComponent(s)}catch(x){return ''}}
 // 読み直しは同じ URL でも頼み直す（show は同じ文書なら何もしないので、ここから直接呼ぶ）
 dwr.addEventListener('click',function(){if(dwr.getAttribute('data-k')==='missing'){location.reload();return}
-dwgo(cur,decodeURIComponent(location.hash.slice(5)))});
+dwgo(cur,dec(location.hash.slice(5)))});
 // ページの中を移るリンク（調査・ヘルプ・ホーム・文書）は、行き先を data-href へ移して href を外す。href があると、
-// マウスを乗せたときにブラウザが左下に行き先を出し、そこに合言葉つきの URL も見えた（2026-10-22 かしぇ「offれない？」）。
+// マウスを乗せたときにブラウザが左下に行き先を出し、そこに合言葉つきの URL も見えた（2026-10-22 ユーザーの指摘「offれない？」）。
 // スクリプトが動かないときは href のまま普通のリンクとして動く。外したリンクはキーボードで選べるよう tabindex を付ける
 document.querySelectorAll('a[href^="#"],a[data-doc]').forEach(function(a){a.setAttribute('data-href',a.getAttribute('href'));a.removeAttribute('href');
 a.setAttribute('role','link');a.tabIndex=0});
 document.addEventListener('keydown',function(e){var a=e.target.closest&&e.target.closest('a[data-href]');if(a&&e.key==='Enter'){e.preventDefault();a.click()}});
 function show(){var h=location.hash,el=null,doc=null;
-if(h.indexOf('#doc/')===0){doc=decodeURIComponent(h.slice(5));if(!document.querySelector('a[data-doc="'+CSS.escape(doc)+'"]'))doc=null}
-else el=h.length>1&&document.getElementById(decodeURIComponent(h.slice(1)));
+if(h.indexOf('#doc/')===0){doc=dec(h.slice(5));if(!doc||!document.querySelector('a[data-doc="'+CSS.escape(doc)+'"]'))doc=null}
+else{var tid=h.length>1?dec(h.slice(1)):'';el=tid?document.getElementById(tid):null}
 document.querySelectorAll('.topic.on').forEach(function(t){if(t!==el)t.classList.remove('on')});if(el&&el.classList.contains('topic'))el.classList.add('on');
 dv.classList.toggle('on',!!doc);b.classList.toggle('doc',!!doc);
-if(doc)document.querySelector('.dochud').setAttribute('data-href','#t-'+doc.split('/')[0]);
-// 失敗した文書は、もう一度開いたときに頼み直す
-if(doc){var u=doc+(dwweb?'?embed=1':'');if(u!==cur||dwf)dwgo(u,doc)}}
+var curKey='';
+if(doc){var ps=doc.split('/'),isCr=ps[0]==='insights'&&ps[1];
+document.querySelector('.dochud').setAttribute('data-href',isCr?'#i-'+ps[1]:'#t-'+ps[0]);
+curKey=isCr?'insights/'+ps[1]:ps[0]}
+document.querySelectorAll('aside a.cur').forEach(function(x){x.classList.remove('cur');x.removeAttribute('aria-current')});
+if(curKey){var cl=document.querySelector('aside li[data-slug="'+CSS.escape(curKey)+'"]>a');if(cl){cl.classList.add('cur');cl.setAttribute('aria-current','page')}}
+else if(el&&el.id){var cl2=document.querySelector('aside a[data-href="#'+CSS.escape(el.id)+'"]');if(cl2){cl2.classList.add('cur');cl2.setAttribute('aria-current','page')}}
+// 失敗した文書は、もう一度開いたときに再取得する。別画面へ戻ったら進行中の待ちをリセットする
+if(doc){var u=doc+(dwweb?'?embed=1':'');if(u!==cur||dwf)dwgo(u,doc)}
+else{dwstop();dwp=false;dwf=false;dwq++;cur='';dv.classList.remove('pend','fail');dw.hidden=true}}
 b.classList.add('js');show();
 function swap(hash,after){var apply=function(){if(location.hash!==hash){ours=true;location.hash=hash}show();top0();marks();if(after)after();enter()};
 if(RM||!vw.animate){apply();return}if(busy)busy.cancel();
 busy=vw.animate([{opacity:1},{opacity:0}],{duration:110,easing:'ease-in',fill:'forwards'});busy.onfinish=function(){busy.cancel();busy=null;apply()}}
-// スマホで開いた一覧から選んだときは、Discord と同じく中身を差し替えてから本体を戻す
+// スマホで開いた一覧から選んだときは、Discord と同じく中身を差し替えてから本体を戻す。
+// imogui 棚では一覧の項目から直接 insight.html を開き、戻る HUD から元トピック（横断なら詳細カード）へ戻せるようにする
 document.addEventListener('click',function(e){var a=e.target.closest&&e.target.closest('a[data-href]');if(!a||e.defaultPrevented)return;
-var h=a.hasAttribute('data-doc')?'#doc/'+a.getAttribute('data-doc'):a.getAttribute('data-href');if(h==='#')h='';e.preventDefault();var closing=m.matches&&b.classList.contains('open');
+var h=a.hasAttribute('data-doc')?'#doc/'+a.getAttribute('data-doc'):a.getAttribute('data-href');
+if(!a.hasAttribute('data-doc')&&b.classList.contains('shelf-imogui')&&a.closest('aside')){
+var li=a.closest('li'),dt=li&&li.getAttribute('data-doc-target');
+if(dt&&document.querySelector('a[data-doc="'+CSS.escape(dt)+'"]'))h='#doc/'+dt}
+if(h==='#')h='';e.preventDefault();var closing=m.matches&&b.classList.contains('open');
 swap(h,closing?function(){pushed=false;setOpen(false)}:null)});
 // ブラウザは hash の節へのスクロールを後から行うので、hashchange でもう一度先頭へ戻す。
 // 端末の戻る・進むで変わったときも、先頭へ戻して同じ動きで出す
@@ -1461,7 +2014,7 @@ function marks(){document.querySelectorAll('.tablewrap,pre').forEach(function(w)
 marks();addEventListener('resize',marks);addEventListener('hashchange',marks);document.addEventListener('toggle',marks,true);
 function pdown(e){if(!m.matches||e.button>0)return;
 // リンクの上から始めた操作も受ける（開いた一覧の項目の上から閉じられるように）。ドラッグの直後のクリックは下で止める
-if(e.target.closest&&e.target.closest('header .menu,summary,input,.pager,.find,dialog,.inst-bar,.tools'))return;
+if(e.target.closest&&e.target.closest('header .menu,summary,input,.pager,.find,.shelf-toggle,dialog,.inst-bar,.tools'))return;
 // 横にスクロールできる表の上で始めた操作は、表のスクロールに譲る
 if(wide(e.target))return;
 var open=b.classList.contains('open');if(!open&&(e.clientX<EDGE||e.clientX>innerWidth-EDGE))return;
@@ -1486,7 +2039,7 @@ if(Math.abs(v)>=FLICK)open=v>0;else open=g0.from>0?moved>-COMMIT:moved>=COMMIT;s
 addEventListener('pointerup',end);addEventListener('pointercancel',end);
 // 文書の枠（iframe）の上の指の動きは枠の中の文書が受け取り、ここへは届かない。文書（skin.FRAME_JS）が送ってくる
 // 指の位置を、本体の上の指の動きとして同じ処理に渡す。これで枠の上でも横に引いて一覧を開閉できる
-// （2026-10-22 かしぇ「サイドバー引っ張って開けないのは結構きつい」）。送り主は今の枠の中の文書だけを受ける
+// （2026-10-22 ユーザーの指摘「サイドバー引っ張って開けないのは結構きつい」）。送り主は今の枠の中の文書だけを受ける
 addEventListener('message',function(e){var d=e.data;if(e.source!==fr.contentWindow||!d||d.imz!=='touch')return;var r=fr.getBoundingClientRect();
 var ev={pointerId:'frame',pointerType:'touch',button:0,target:fr,timeStamp:performance.now(),clientX:r.left+d.x,clientY:r.top+d.y,preventDefault:function(){}};
 if(d.type==='down')pdown(ev);else if(d.type==='move')pmove(ev);
@@ -1512,7 +2065,7 @@ else{w=Math.max(200,w);last=w;b.style.setProperty('--side',w+'px');st(String(w))
 // 折りたたみ（details.more）の開閉を、中身の高さと透明度の動きでつなぐ。details は既定では一瞬で開閉する。
 // 札の高さは動かさず、開いたらすぐ最終の高さにして、中身を切り抜きの範囲で上から見せていく。
 // 高さを動かすと、Safari は札の影をコマごとに描き直す。「ほか N 媒体」は画面の10倍ほどの高さがあり、
-// 1コマに約0.36秒かかって、一瞬で切り替わって見えた（2026-10-22 かしぇ「一瞬できりかわるように見えてる」）。
+// 1コマに約0.36秒かかって、一瞬で切り替わって見えた（2026-10-22 ユーザーの指摘「一瞬できりかわるように見えてる」）。
 // 見せていくのは画面に見えている範囲だけ。閉じるときも同じ範囲を下から消し、終わってから open を外す
 // 説明の節の画面の図は、見ている端末（760px を境にスマホとパソコン）の組だけを開いたまま残し、もう一方は畳む
 document.querySelectorAll('#guide details[data-dev]').forEach(function(d){if(d.getAttribute('data-dev')!==(matchMedia('(max-width:760px)').matches?'sp':'pc'))d.open=false});
@@ -1530,9 +2083,12 @@ an.onfinish=function(){if(dt.classList.contains('closing')){dt.open=false;dt.cla
 // 一覧の検索とページ送り。項目は消さずに class（.off）で隠す（選んでいる調査の印は :has() で項目を名指ししている）。
 // 検索語は空白で区切り、全部の語がどこかに入っている調査を残す。探す先は 題名 → 題名の側（slug・日付・媒体のホスト）→ 読み（map.md の「読み:」）→ 用語・人・媒体。
 // 題名で当たった所は光らせ、読み・用語・人・媒体で当たったら、その文を項目の下に1行添える（NN/g: 途中で当たる候補は、打った文字のほうを強調する）。
-// 根拠は ~/research/ja-incremental-search（2026-10-22）。1ページの件数は決めず、一覧の高さに収まるまで項目の実際の高さを積んで区切る
+// 1ページの件数は決めず、一覧の高さに収まるまで項目の実際の高さを積んで区切る
 var as=s.querySelector('aside'),ol=as.querySelector('ol'),fi=document.getElementById('find'),fl=fi.parentNode,
-none=as.querySelector('.find-none'),live=document.getElementById('find-n'),pgs=[].slice.call(document.querySelectorAll('.pager'));
+none=as.querySelector('.find-none'),shNone=as.querySelector('.shelf-none'),live=document.getElementById('find-n'),
+pgs=[].slice.call(document.querySelectorAll('.pager')),shTog=document.getElementById('shelf-toggle'),
+KS='imozuru-shelf',shelf='imozuru';
+try{if(localStorage.getItem(KS)==='imogui')shelf='imogui'}catch(x){}
 // 文字の畳み方。大文字小文字・カタカナとひらがな・全角と半角の英数・欧文のアクセント（é→e・ü→u・ñ→n）を同じにする。元の文を1コード単位ずつ見て1文字を必ず1文字に直す（İ のように小文字化で2文字になるものも1文字にする）ため、当たった位置がそのまま元の文の位置になる
 // アクセントは1文字ずつ NFD に分けて結合アクセント（U+0300〜036F）だけを外す。外した結果が1文字にならないもの（濁点・半濁点つきのかな、ハングルの音節）は元のまま残す
 function fold(v){var s=String(v),o='';for(var i=0;i<s.length;i++){var ch=s.charAt(i),c=s.charCodeAt(i),l,d;
@@ -1571,6 +2127,7 @@ var fh=flat(h);for(j=0;j<al.length;j++){var fk=flat(kv.k+al[j]);if(fk.length>1&&
 var items=[].slice.call(ol.children).map(function(li){var w=[];try{w=JSON.parse(li.getAttribute('data-w')||'[]')}catch(x){}
 var q=li.querySelector('.q'),t=q.textContent,r=li.getAttribute('data-r')||'';
 return {li:li,a:li.querySelector('a'),q:q,t:t,f:fold(t),s:fold(li.getAttribute('data-s')||''),r:r,rf:fold(r),
+slug:li.getAttribute('data-slug')||'',ins:li.getAttribute('data-insight')==='1',cross:li.getAttribute('data-kind')==='cross',
 w:w.map(function(p){return [p[0],p[1],fold(p[1])]})}}),shown=items,pages=[items],pi=0,seq=0,running=[];
 // 題名を、当たった範囲に印（mark）を付けて組み直す
 function mark(el,txt,rs){el.textContent='';rs.sort(function(x,y){return x[0]-y[0]});var at=0;rs.forEach(function(r){if(r[0]<at)return;
@@ -1582,15 +2139,18 @@ if(!el){el=document.createElement('span');el.className='hit';it.a.appendChild(el
 var txt=h[1],at=h[2],len=h[3];if(at>16){txt='…'+txt.slice(at-8);at=9}
 el.textContent='';var k=document.createElement('b');k.textContent=h[0];el.appendChild(k);var body=document.createElement('span');el.appendChild(body);
 mark(body,txt,at>=0&&len?[[at,len]]:[])}
-function filter(){var q=fold(fi.value.normalize('NFKC')).split(' ').filter(Boolean);shown=[];
-items.forEach(function(it){var hit=null,rs=[],ok=q.every(function(k){var kv=kana(k),m=find(it.f,k,kv);if(m){if(m[0]>=0)rs.push(m);return true}
+function filter(){var q=fold(fi.value.normalize('NFKC')).split(' ').filter(Boolean),imogui=shelf==='imogui';shown=[];
+items.forEach(function(it){if(imogui?!it.ins:it.cross){mark(it.q,it.t,[]);setHit(it,null);return}
+var hit=null,rs=[],ok=q.every(function(k){var kv=kana(k),m=find(it.f,k,kv);if(m){if(m[0]>=0)rs.push(m);return true}
 if(find(it.s,k,kv))return true;
 m=find(it.rf,k,kv);if(m){if(!hit)hit=['読み',it.r,m[0],m[1]];return true}
 for(var i=0;i<it.w.length;i++){m=find(it.w[i][2],k,kv);if(m){if(!hit)hit=[it.w[i][0],it.w[i][1],m[0],m[1]];return true}}return false});
 // 題名は1行で切れるので、後ろのほうで当たった印は見えない。そのときは当たった前後を下の1行に出す
 if(ok&&!hit&&rs.length){rs.sort(function(x,y){return x[0]-y[0]});if(rs[0][0]>16)hit=['題名',it.t,rs[0][0],rs[0][1]]}
 mark(it.q,it.t,ok?rs:[]);setHit(it,ok&&hit);if(ok)shown.push(it)});
-none.hidden=shown.length>0;none.querySelector('.nq').textContent=fi.value;live.textContent=q.length?shown.length+'件':'';fl.classList.toggle('has',fi.value!=='')}
+var emptyShelf=imogui&&q.length===0&&shown.length===0;
+if(shNone)shNone.hidden=!emptyShelf;
+none.hidden=emptyShelf||shown.length>0;none.querySelector('.nq').textContent=fi.value;live.textContent=q.length?shown.length+'件':'';fl.classList.toggle('has',fi.value!=='')}
 function room(){var cs=getComputedStyle(as);return as.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom)}
 // 区切り直す。keep に渡した項目が載るページを開く。畳んだ一覧（幅がほぼ0）は測れないので、開いたときに測り直す
 function paginate(keep){if(as.clientWidth<120)return;var H=room(),hide={};stop();
@@ -1622,10 +2182,28 @@ function refilter(){filter();pi=0;paginate();if(!RM&&ol.animate)running=pages[0]
 // 変換中も打つたびに絞る（欄の打ちかけのローマ字は kana() が続きの候補へ広げる）。Firefox は確定の input を compositionend より先に出すので、確定でも絞り直す
 fi.addEventListener('input',refilter);fi.addEventListener('compositionend',refilter);
 // Enter で先頭の調査を開き、Esc で検索語を消す。ただし変換中の Enter と Esc は IME のもの（確定・取り消し）なので触らない。
-// Obsidian で、変換を確定する Enter が先頭の候補を開く不具合があった（ja-incremental-search の obsidian-ime-search.md）。Safari は keyCode 229 で見分ける
+// Obsidian で、変換を確定する Enter が先頭の候補を開く不具合があった。Safari は keyCode 229 で見分ける
 fi.addEventListener('keydown',function(e){if(e.isComposing||e.keyCode===229)return;
 if(e.key==='Enter'&&shown.length){e.preventDefault();fi.blur();shown[0].a.click()}
 else if(e.key==='Escape'&&fi.value){fi.value='';refilter()}});
+function syncShelfUI(){var imogui=shelf==='imogui';b.classList.toggle('shelf-imogui',imogui);
+var nImz=shTog?shTog.getAttribute('data-imozuru-count')||'':'',nImg=shTog?shTog.getAttribute('data-imogui-count')||'':'';
+var hl=s.querySelector('.home-link');if(hl)hl.setAttribute('aria-label',imogui?'imogui 知識の地図へ':'imozuru ホームへ');
+if(shTog){shTog.setAttribute('aria-label',imogui?'imozuru（調査 '+nImz+' 件）へ切り替え':'imogui（洞察 '+nImg+' 件）へ切り替え');
+shTog.setAttribute('data-tip',imogui?'imozuru · '+nImz+'件':'imogui · 洞察'+nImg+'件')}
+fi.placeholder=imogui?(nImg?'洞察 '+nImg+' 件から検索':'洞察レポートを検索'):(nImz?nImz+' 件から検索':'トピック・用語・人・媒体')}
+function setShelf(next,announce){shelf=next==='imogui'?'imogui':'imozuru';try{localStorage.setItem(KS,shelf)}catch(x){}
+syncShelfUI();refilter();if(shelf==='imogui'&&location.hash.indexOf('#t-')===0)swap('');
+if(announce)live.textContent=shelf+' を表示（'+shown.length+'件）'}
+if(shTog)shTog.addEventListener('click',function(){setShelf(shelf==='imogui'?'imozuru':'imogui',true)});
+// 知識の地図の詳細札から、該当カテゴリのトピック絞り込み・洞察/トピック遷移を受ける
+addEventListener('imogui:filter-category',function(e){var q=e.detail&&typeof e.detail.query==='string'?e.detail.query:'';
+if(!q)return;
+if(m.matches){setOpen(true)}else if(b.classList.contains('collapsed')){b.classList.remove('collapsed');b.style.setProperty('--side',last+'px');st(String(last))}
+setShelf('imozuru',false);fi.value=q;refilter();fi.focus()});
+addEventListener('imogui:open-hash',function(e){var h=e.detail&&typeof e.detail.hash==='string'?e.detail.hash:'';
+if(!h)return;var closing=m.matches&&b.classList.contains('open');swap(h,closing?function(){pushed=false;setOpen(false)}:null)});
+if(shNone)shNone.querySelector('button').addEventListener('click',function(){setShelf('imozuru',true);if(shTog)shTog.focus()});
 function clearFind(){fi.value='';refilter();fi.focus()}
 fl.querySelector('.clear').addEventListener('click',clearFind);none.querySelector('button').addEventListener('click',clearFind);
 pgs.forEach(function(p){var n=p.querySelector('.pg-n');
@@ -1643,24 +2221,26 @@ wacc+=e.deltaY;if(Math.abs(wacc)<40)return;var d=wacc>0?1:-1;wacc=0;wat=e.timeSt
 var sw=null;as.addEventListener('touchstart',function(e){sw=e.touches.length===1?{x:e.touches[0].clientX,y:e.touches[0].clientY}:null},{passive:true});
 as.addEventListener('touchend',function(e){if(!sw||!m.matches)return;var c=e.changedTouches[0],dx=c.clientX-sw.x,dy=c.clientY-sw.y;sw=null;
 if(Math.abs(dy)>48&&Math.abs(dy)>1.5*Math.abs(dx)){var d=dy<0?1:-1;go(pi+d,d)}});
-function current(){var h=location.hash;for(var i=0;i<shown.length;i++)if(shown[i].a.getAttribute('data-href')===h)return shown[i];return null}
+function current(){var h=location.hash,key='';
+if(h.indexOf('#doc/')===0){var dc=dec(h.slice(5));if(dc){var ps=dc.split('/');key=ps[0]==='insights'&&ps[1]?'insights/'+ps[1]:ps[0]}}
+for(var i=0;i<shown.length;i++)if(shown[i].a.getAttribute('data-href')===h||(key&&shown[i].slug===key))return shown[i];return null}
 // 選んでいる調査が今のページに無いとき（直接 #t-… で開いた・戻るで戻った）は、それが載るページへ移る
 function follow(){var c=current();if(!c||pages[pi].indexOf(c)>=0)return;for(var i=0;i<pages.length;i++)if(pages[i].indexOf(c)>=0){go(i,i>pi?1:-1);return}}
 addEventListener('hashchange',follow);
 // 一覧の高さが変わったら（画面の回転・PC の窓の大きさ・畳んだ一覧を開いた）区切り直す。今のページの先頭の項目を保つ
-filter();paginate(current());
+syncShelfUI();filter();paginate(current());
 if(window.ResizeObserver)new ResizeObserver(function(){var k=current()||(pages[pi]||[])[0];paginate(k)}).observe(as);
 if(document.fonts&&document.fonts.ready)document.fonts.ready.then(function(){paginate(current()||(pages[pi]||[])[0])});
 })();""".replace("@@DOC_STATES@@", json.dumps(DOC_STATES, ensure_ascii=False))
 
-# アプリとして入れる・感想と要望を送る・文書を PDF で保存する（2026-10-25 かしぇ）。SIDE_JS とは別に置き、同じくハッシュで許す
+# アプリとして入れる・感想と要望を送る・文書を PDF で保存する（2026-10-25 ユーザーの指摘）。SIDE_JS とは別に置き、同じくハッシュで許す
 FEATURE_JS = r"""(function(){var b=document.body,RM=matchMedia('(prefers-reduced-motion:reduce)');
-// 出る・消えるの動き（design-library animations/modal-family.md: 開くは下から 16px・0.97 倍から約 0.3 秒で減速、閉じるは 0.2 秒で加速して去る。
+// 出る・消えるの動き（開くは下から 16px・0.97 倍から約 0.3 秒で減速、閉じるは 0.2 秒で加速して去る。
 // 開くのと同じ長さで閉じると、操作のあとに待たされる）
 function rise(el,out,done){if(RM.matches||!el.animate){if(done)done();return}
 var a=el.animate(out?[{opacity:1,transform:'none'},{opacity:0,transform:'translateY(10px)'}]:[{opacity:0,transform:'translateY(16px) scale(.97)'},{opacity:1,transform:'none'}],
 {duration:out?200:300,easing:out?'cubic-bezier(.55,0,1,.45)':'cubic-bezier(.2,.8,.2,1)'});if(done)a.onfinish=done}
-// 小窓は標準の dialog。閉じたらフォーカスを開いたボタンへ戻す（parts/modal.md・APG）
+// 小窓は標準の dialog。閉じたらフォーカスを開いたボタンへ戻す
 function openD(d){d._from=document.activeElement;d.showModal();rise(d,false)}
 function closeD(d){if(d.open&&!d._closing){d._closing=true;rise(d,true,function(){d._closing=false;d.close()})}}
 document.querySelectorAll('dialog.dlg').forEach(function(d){
@@ -1706,18 +2286,502 @@ setTimeout(function(){fm.reset();fd.classList.add('sent');var c=fd.querySelector
 // iPhone と Safari は枠の文書の印刷を頼んでも画面全体を刷るので、文書だけを1枚のページとして開き、そこで印刷の画面を出す（窓口の ?print=1）
 var pb=document.querySelector('.docprint'),fr=document.querySelector('#docview iframe'),PCSS=@@PRINT_CSS@@;
 if(pb&&fr)pb.addEventListener('click',function(){var w=fr.contentWindow,d=null;try{d=w.document;if(!d.body)d=null}catch(x){d=null}
-if(!d){window.open(fr.src,'_blank','noopener');return}
+if(!d){window.open(fr.getAttribute('data-cur')||fr.src,'_blank','noopener');return}
 if(web&&(ios||plat==='safari')){location.href=w.location.pathname+'?print=1';return}
 if(!d.getElementById('imz-print')){var s=d.createElement('style');s.id='imz-print';s.textContent=PCSS;d.head.appendChild(s)}
-var op=[];d.querySelectorAll('details.s:not([open]),details.ans:not([open])').forEach(function(x){x.open=true;op.push(x)});
+var op=[];d.querySelectorAll('details.s:not([open]),details.ans:not([open]),ol.notes>li>details:not([open]),details.level:not([open]),details.sq:not([open]),details.threat:not([open])').forEach(function(x){x.open=true;op.push(x)});
 w.addEventListener('afterprint',function(){op.forEach(function(x){x.open=false})},{once:true});
 w.focus();w.print()});
 })();""".replace("@@PRINT_CSS@@", json.dumps(skin.PRINT_CSS))
 
-# サーバーに届かないとき、service worker（sw_js）が本体の代わりに返す1枚（2026-10-25 かしぇ「止まっているときの代わりの画面を端末に置いておく仕組み　ほしいね」）。
+# 知識の地図（imogui 棚ホームのズーム包含円図譜）。外部ライブラリ無しで静的 HTML・--bundle 互換を保つ。
+# ラベル衝突と円への被りを防ぐため、親円の天冠余白・12 時位置の象牙水平銘板・末端円の内接幅チェックと 2D 衝突回避を適用する
+MAP_JS = r"""(function(){
+var mapSec=document.getElementById('imogui-map'),svgEl=document.getElementById('imogui-svg'),stageEl=document.getElementById('imogui-stage');
+if(!mapSec||!svgEl||!stageEl)return;
+var payload=null;
+try{payload=JSON.parse(mapSec.getAttribute('data-map')||'null')}catch(x){return}
+if(!payload||typeof payload!=='object'||!payload.root||typeof payload.root!=='object')return;
+
+var SVG_NS='http://www.w3.org/2000/svg';
+var hoverEl=document.getElementById('imogui-hover'),crumbsEl=document.getElementById('imogui-crumbs'),
+statsEl=document.getElementById('imogui-stats'),resetBtn=document.getElementById('imogui-reset'),
+hintEl=document.getElementById('imogui-hint'),dTitle=document.getElementById('imogui-d-title'),
+dMeta=document.getElementById('imogui-d-meta'),dDesc=document.getElementById('imogui-d-desc'),
+dLifted=document.getElementById('imogui-d-lifted'),dChildren=document.getElementById('imogui-d-children'),
+dCta=document.getElementById('imogui-d-cta'),dFoot=document.getElementById('imogui-d-foot');
+
+var nodeMap=Object.create(null),rootNode=null,focusNode=null,selectedNode=null,view={x:0,y:0,r:100},animId=0;
+var VIEW_W=660,VIEW_H=460;
+
+function svgNode(tag,attrs){
+  var el=document.createElementNS(SVG_NS,tag);
+  if(attrs){Object.keys(attrs).forEach(function(k){el.setAttribute(k,String(attrs[k]))})}
+  return el;
+}
+
+function enrich(raw,parent,depth){
+  var kids=Array.isArray(raw.children)?raw.children:[];
+  var ins=Array.isArray(raw.insights)?raw.insights:[];
+  var tps=Array.isArray(raw.topics)?raw.topics:[];
+  var lks=Array.isArray(raw.links)?raw.links:[];
+  var n={id:String(raw.id||''),name:String(raw.name||''),desc:String(raw.desc||''),muted:raw.muted===true,
+    parent:parent,depth:depth,children:[],insights:ins,topics:tps,links:lks,count:Number.isFinite(raw.count)?raw.count:0};
+  var insSet=Object.create(null);
+  ins.forEach(function(item){if(item)insSet[item.doc||item.slug]=true});
+  if(kids.length){
+    n.children=kids.map(function(c){return enrich(c,n,depth+1)});
+    var ownSet=Object.create(null);
+    tps.forEach(function(t){if(t&&t.slug)ownSet[t.slug]=true});
+    n.children.forEach(function(c){
+      Object.keys(c._slugs).forEach(function(s){ownSet[s]=true});
+      Object.keys(c._insDocs).forEach(function(d){insSet[d]=true});
+    });
+    n._slugs=ownSet;
+    n._insDocs=insSet;
+    var uCnt=Object.keys(ownSet).length;
+    n.totalCount=uCnt>0?uCnt:n.children.reduce(function(s,c){return s+c.totalCount},0);
+    n.insightCount=Object.keys(insSet).length;
+    n.catCount=(depth>0&&!n.muted?1:0)+n.children.reduce(function(s,c){return s+c.catCount},0);
+  }else{
+    var leafSet=Object.create(null);
+    tps.forEach(function(t){if(t&&t.slug)leafSet[t.slug]=true});
+    n._slugs=leafSet;
+    n._insDocs=insSet;
+    n.totalCount=n.count>0?n.count:tps.length;
+    n.insightCount=Object.keys(insSet).length;
+    n.catCount=depth>0&&!n.muted?1:0;
+  }
+  nodeMap[n.id]=n;
+  return n;
+}
+
+// 兄弟円のパッキング（重複ゼロ＋外接円を反復精密化）
+function packSiblings(items){
+  if(!items.length)return {r:12};
+  if(items.length===1){items[0].lx=0;items[0].ly=0;return {r:items[0].r}}
+  var sorted=items.slice().sort(function(a,b){return b.r-a.r});
+  var gap=5.5;
+  sorted[0].lx=0;sorted[0].ly=0;
+  sorted[1].lx=sorted[0].r+sorted[1].r+gap;sorted[1].ly=0;
+  for(var i=2;i<sorted.length;i++){
+    var c=sorted[i],best=null;
+    for(var a=0;a<i;a++){
+      for(var b=a+1;b<i;b++){
+        var ca=sorted[a],cb=sorted[b],da=ca.r+c.r+gap,db=cb.r+c.r+gap;
+        var dx=cb.lx-ca.lx,dy=cb.ly-ca.ly,d=Math.hypot(dx,dy);
+        if(d<1e-6||d>da+db||d<Math.abs(da-db))continue;
+        var ex=dx/d,ey=dy/d,x=(da*da-db*db+d*d)/(2*d),h=Math.sqrt(Math.max(0,da*da-x*x));
+        for(var si=0;si<2;si++){
+          var s=si===0?1:-1,px=ca.lx+x*ex-s*h*ey,py=ca.ly+x*ey+s*h*ex,ok=true;
+          for(var k=0;k<i;k++){
+            var ck=sorted[k];
+            if(Math.hypot(px-ck.lx,py-ck.ly)<ck.r+c.r+gap-0.5){ok=false;break}
+          }
+          if(!ok)continue;
+          var dist0=Math.hypot(px,py);
+          if(!best||dist0<best.dist0)best={px:px,py:py,dist0:dist0};
+        }
+      }
+    }
+    if(best){c.lx=best.px;c.ly=best.py}
+    else{var ang=i*2.39996,rad=sorted[0].r+c.r+gap*2;c.lx=Math.cos(ang)*rad;c.ly=Math.sin(ang)*rad}
+  }
+  var cx=0,cy=0,wsum=0;
+  sorted.forEach(function(it){cx+=it.lx*it.r;cy+=it.ly*it.r;wsum+=it.r});
+  if(wsum>0){cx/=wsum;cy/=wsum}
+  for(var step=0;step<18;step++){
+    var far=sorted[0],maxD=-1;
+    sorted.forEach(function(it){var dd=Math.hypot(it.lx-cx,it.ly-cy)+it.r;if(dd>maxD){maxD=dd;far=it}});
+    var fdx=far.lx-cx,fdy=far.ly-cy,fd=Math.hypot(fdx,fdy)||1;
+    cx+=(fdx/fd)*(maxD*0.04);cy+=(fdy/fd)*(maxD*0.04);
+  }
+  var R=0;
+  sorted.forEach(function(it){it.lx-=cx;it.ly-=cy;R=Math.max(R,Math.hypot(it.lx,it.ly)+it.r)});
+  return {r:R};
+}
+
+// 親円の上端に天冠余白を確保するため、子円群をわずかに下へ逃がす
+function layoutPack(n){
+  if(!n.children.length){n.r=Math.sqrt(Math.max(n.totalCount,2.5))*8.5+9;return}
+  n.children.forEach(layoutPack);
+  var res=packSiblings(n.children);
+  if(n.depth===0){n.r=res.r+16;return}
+  var shift=Math.max(8,res.r*0.11);
+  n.children.forEach(function(c){c.ly+=shift});
+  var maxR=0;
+  n.children.forEach(function(c){maxR=Math.max(maxR,Math.hypot(c.lx,c.ly)+c.r)});
+  n.r=maxR+Math.max(10,res.r*0.07);
+}
+
+function assignAbs(n,x,y){n.x=x;n.y=y;n.children.forEach(function(c){assignAbs(c,x+c.lx,y+c.ly)})}
+function ancestors(n){var a=[];for(var p=n;p;p=p.parent)a.unshift(p);return a}
+function allNodes(n,out){out=out||[];out.push(n);n.children.forEach(function(c){allNodes(c,out)});return out}
+
+function collectLinks(target){
+  var pairs=[],sub=Object.create(null);
+  allNodes(target).forEach(function(n){sub[n.id]=true});
+  allNodes(rootNode).forEach(function(n){
+    n.links.forEach(function(tid){
+      if(sub[n.id]||sub[tid]){
+        var other=nodeMap[tid];
+        if(other&&n.id<other.id)pairs.push([n,other]);
+      }
+    });
+  });
+  return pairs;
+}
+
+function estTextWidth(str,fs){
+  var w=0;
+  for(var i=0;i<str.length;i++)w+=str.charCodeAt(i)>127?1.02:0.6;
+  return w*fs;
+}
+function hitBox(a,b,pad){return !(a.x+a.w+pad<=b.x||b.x+b.w+pad<=a.x||a.y+a.h+pad<=b.y||b.y+b.h+pad<=a.y)}
+
+function charKind(code){
+  if(code>=0x30A0&&code<=0x30FF)return 1; // カタカナ
+  if(code>=0x3040&&code<=0x309F)return 2; // ひらがな
+  if((code>=0x30&&code<=0x39)||(code>=0x41&&code<=0x5A)||(code>=0x61&&code<=0x7A))return 3; // 英数字
+  return 4; // 漢字・その他
+}
+// 単語の途中で不自然に切らないよう、区切り記号→文字種境界の順で自然な 2 行分割を探す
+function splitNatural(str,maxW,fs){
+  if(estTextWidth(str,fs)<=maxW)return [str];
+  var best=null,mid=str.length/2;
+  for(var i=1;i<str.length-1;i++){
+    var ch=str.charAt(i);
+    if(ch==='・'||ch==='／'||ch==='/'||ch===' '||ch==='-'||ch==='−'){
+      var a1=str.slice(0,i+1).trim(),b1=str.slice(i+1).trim();
+      if(a1&&b1&&estTextWidth(a1,fs)<=maxW&&estTextWidth(b1,fs)<=maxW){
+        var sc=Math.abs(i+0.5-mid);
+        if(!best||sc<best.sc)best={lines:[a1,b1],sc:sc};
+      }
+    }
+  }
+  if(best)return best.lines;
+  for(var j=1;j<str.length;j++){
+    var k0=charKind(str.charCodeAt(j-1)),k1=charKind(str.charCodeAt(j));
+    if(k0!==k1&&!(k0===2&&k1===2)){
+      var a2=str.slice(0,j),b2=str.slice(j);
+      if(a2.length>=2&&b2.length>=2&&estTextWidth(a2,fs)<=maxW&&estTextWidth(b2,fs)<=maxW){
+        var sc2=Math.abs(j-mid);
+        if(!best||sc2<best.sc)best={lines:[a2,b2],sc:sc2};
+      }
+    }
+  }
+  return best?best.lines:null;
+}
+function fitLeafLabel(str,maxW,baseFs,allowTrunc){
+  var sizes=[baseFs,Math.max(10.5,baseFs-1),Math.max(10,baseFs-2)];
+  for(var i=0;i<sizes.length;i++){
+    if(estTextWidth(str,sizes[i])<=maxW)return {lines:[str],fs:sizes[i]};
+  }
+  for(var j=0;j<sizes.length;j++){
+    var sp=splitNatural(str,maxW,sizes[j]);
+    if(sp)return {lines:sp,fs:sizes[j]};
+  }
+  if(!allowTrunc)return null;
+  var fs=sizes[sizes.length-1],lbl=str;
+  while(lbl.length>3&&estTextWidth(lbl+'…',fs)>maxW)lbl=lbl.slice(0,-1);
+  return lbl.length>=4?{lines:[lbl+'…'],fs:fs}:null;
+}
+
+function drawPack(){
+  while(svgEl.firstChild)svgEl.removeChild(svgEl.firstChild);
+  // 画面幅の実寸に合わせて viewBox を 1:1 CSS ピクセルに保ち、スマホ幅で円と文字が極小化しないようにする
+  var W=Math.max(260,Math.round(stageEl.clientWidth||VIEW_W)),H=Math.max(240,Math.round(stageEl.clientHeight||VIEW_H));
+  svgEl.setAttribute('viewBox','0 0 '+W+' '+H);
+  var k=Math.min(W,H)/(view.r*2.18);
+  var tx=function(x){return (x-view.x)*k+W/2},ty=function(y){return (y-view.y)*k+H/2+4};
+  var nodes=allNodes(rootNode),focusSub=Object.create(null);
+  allNodes(focusNode).forEach(function(fn){focusSub[fn.id]=true});
+  var sel=selectedNode||focusNode,links=collectLinks(sel);
+
+  // 淡い経緯線
+  var gridR=Math.round(Math.min(W,H)*0.42);
+  var gridG=svgNode('g',{stroke:'var(--ivory-line)','stroke-opacity':'0.36','stroke-width':'0.7',fill:'none'});
+  gridG.appendChild(svgNode('line',{x1:W/2,y1:10,x2:W/2,y2:H-10}));
+  gridG.appendChild(svgNode('line',{x1:10,y1:H/2+4,x2:W-10,y2:H/2+4}));
+  gridG.appendChild(svgNode('circle',{cx:W/2,cy:H/2+4,r:gridR,'stroke-dasharray':'2 4'}));
+  svgEl.appendChild(gridG);
+
+  var cLayer=svgNode('g',{}),lLayer=svgNode('g',{'pointer-events':'none'});
+  nodes.forEach(function(n){
+    if(n.depth===0)return;
+    var cx=tx(n.x),cy=ty(n.y),sr=n.r*k;
+    if(sr<2||cx+sr<-40||cx-sr>W+40||cy+sr<-40||cy-sr>H+40)return;
+    var inFocus=!!focusSub[n.id],isSel=n===sel,isLeaf=!n.children.length,hasIns=n.insights.length>0,relDepth=n.depth-focusNode.depth;
+    // 拡大中、対象外の外縁円は視線を散らさないよう大きく沈める
+    var fill=n.muted?'var(--ivory)':(hasIns&&relDepth>=0&&relDepth<=1?'var(--ivory-hi)':(n.depth<=1?'var(--ivory)':'var(--ivory-hi)'));
+    var stroke='var(--ivory-line)',sw=1,dash='';
+    if(n.muted){stroke='var(--ivory-sub)';dash='3 3'}
+    else if(hasIns){stroke='var(--amber-dark)';sw=isSel?1.8:1.3}
+    else if(isSel){stroke='var(--ivory-ink)';sw=1.6}
+    else if(n.depth===1){stroke='var(--ivory-sub)';sw=1.15}
+    var clickable=inFocus&&(relDepth===1||(relDepth===0&&n===focusNode));
+    var attrs={'data-nid':n.id,cx:cx.toFixed(1),cy:cy.toFixed(1),r:sr.toFixed(1),fill:fill,
+      'fill-opacity':inFocus?(isLeaf?'0.94':'0.72'):'0.18',
+      stroke:stroke,'stroke-opacity':inFocus?'1':'0.22','stroke-width':sw};
+    if(dash)attrs['stroke-dasharray']=dash;
+    if(clickable)attrs.style='cursor:pointer';else attrs['pointer-events']='none';
+    cLayer.appendChild(svgNode('circle',attrs));
+  });
+
+  // 選択時のみ関係線（円内文字へ絶対に被らないよう外周縁どうしを弓なりに結び、近接円では接点を外へ開いてドットの重なりを防ぐ）
+  if(sel.depth>0&&links.length){
+    links.forEach(function(pair){
+      var a=pair[0],b=pair[1];
+      if(!focusSub[a.id]||!focusSub[b.id])return;
+      var ax0=tx(a.x),ay0=ty(a.y),bx0=tx(b.x),by0=ty(b.y),ar=a.r*k,br=b.r*k;
+      var dx=bx0-ax0,dy=by0-ay0,dist=Math.hypot(dx,dy);
+      if(dist<ar+br-0.5)return;
+      var ux=dx/dist,uy=dy/dist,gap=dist-ar-br;
+      var ang=gap<20?0.26:0.08,cs=Math.cos(ang),sn=Math.sin(ang);
+      var ax=ax0+(ux*cs-uy*sn)*ar,ay=ay0+(uy*cs+ux*sn)*ar;
+      var bx=bx0+(-ux*cs-uy*sn)*br,by=by0+(-uy*cs+ux*sn)*br;
+      var chord=Math.hypot(bx-ax,by-ay),bow=Math.min(28,Math.max(12,chord*0.32));
+      var mx=(ax+bx)/2,my=(ay+by)/2,qx=mx-uy*bow,qy=my+ux*bow;
+      cLayer.appendChild(svgNode('path',{d:'M'+ax.toFixed(1)+','+ay.toFixed(1)+' Q'+qx.toFixed(1)+','+qy.toFixed(1)+' '+bx.toFixed(1)+','+by.toFixed(1),
+        fill:'none',stroke:'var(--p-src)','stroke-width':'1.6','stroke-dasharray':'3 2.5','pointer-events':'none'}));
+      cLayer.appendChild(svgNode('circle',{cx:ax.toFixed(1),cy:ay.toFixed(1),r:'2.7',fill:'var(--p-src)','pointer-events':'none'}));
+      cLayer.appendChild(svgNode('circle',{cx:bx.toFixed(1),cy:by.toFixed(1),r:'2.7',fill:'var(--p-src)','pointer-events':'none'}));
+    });
+  }
+
+  // ラベル保護：フォーカス配下のノードだけを対象にし、象牙水平銘板・内接幅/2行折り返し・2D 衝突回避を順に適用
+  var placed=[],cands=allNodes(focusNode).filter(function(n){var rd=n.depth-focusNode.depth;return n.depth>0&&(rd===1||rd===2)})
+    .sort(function(a,b){return (a.depth-b.depth)||(b.r-a.r)});
+
+  cands.forEach(function(n){
+    var cx=tx(n.x),cy=ty(n.y),sr=n.r*k,relDepth=n.depth-focusNode.depth;
+    if(cx+sr<0||cx-sr>W||cy+sr<0||cy-sr>H)return;
+    if(n.children.length){
+      if(relDepth===1&&sr<24)return;
+      if(relDepth===2&&sr<(n.insights.length?32:44))return;
+      var fs=relDepth===1?(sr>=82?13.5:12):11,dotW=n.insights.length?10:0,padX=8;
+      var tw=estTextWidth(n.name,fs),pw=tw+dotW+padX*2,ph=fs+8;
+      var px=Math.max(6,Math.min(W-pw-6,cx-pw/2)),py=Math.max(6,cy-sr-ph*0.42);
+      var box={x:px,y:py,w:pw,h:ph};
+      if(placed.some(function(b){return hitBox(box,b,3)}))return;
+      placed.push(box);
+      var g=svgNode('g',{'data-label':n.id});
+      g.appendChild(svgNode('rect',{x:px.toFixed(1),y:py.toFixed(1),width:pw.toFixed(1),height:ph.toFixed(1),rx:'1.5',
+        fill:'var(--ivory-hi)',stroke:n.insights.length?'var(--amber-dark)':'var(--ivory-line)','stroke-width':'0.9'}));
+      if(n.insights.length)g.appendChild(svgNode('circle',{cx:(px+padX+3).toFixed(1),cy:(py+ph/2).toFixed(1),r:'3',fill:'var(--amber-dark)'}));
+      var txEl=svgNode('text',{x:(px+padX+dotW).toFixed(1),y:(py+ph/2+fs*0.34).toFixed(1),'font-family':'var(--head)','font-size':fs,'font-weight':'700',fill:'var(--sumi)'});
+      txEl.textContent=n.name;
+      g.appendChild(txEl);
+      lLayer.appendChild(g);
+    }else{
+      if(relDepth===2&&sr<(n.insights.length?26:34))return;
+      if(sr<22)return;
+      var baseFs=sr>=54?13:(sr>=36?12:11),maxW=sr*1.7;
+      // 孫階層（relDepth===2）は省略記号で途中切れを出さず、全文が綺麗に収まる円だけ表示する
+      var fit=fitLeafLabel(n.name,maxW,baseFs,relDepth===1);
+      if(!fit)return;
+      var lines=fit.lines,lfs=fit.fs;
+      var ltw=lines.reduce(function(m,s){return Math.max(m,estTextWidth(s,lfs))},0);
+      var showCnt=relDepth===1&&sr>=30;
+      var lh=lfs+3,bh=lines.length*lh+(showCnt?16:2);
+      if(showCnt&&bh>sr*1.7){showCnt=false;bh=lines.length*lh+2}
+      var lbox={x:cx-ltw/2,y:cy-bh/2,w:ltw,h:bh};
+      if(placed.some(function(b){return hitBox(lbox,b,2)}))return;
+      placed.push(lbox);
+      var lg=svgNode('g',{'data-label':n.id});
+      var startY=cy-(bh/2)+lfs*0.92;
+      lines.forEach(function(ln,idx){
+        var t1=svgNode('text',{x:cx.toFixed(1),y:(startY+idx*lh).toFixed(1),'text-anchor':'middle','font-family':'var(--head)','font-size':lfs,'font-weight':'700',
+          fill:n.muted?'var(--ivory-sub)':'var(--sumi)',stroke:'var(--ivory-hi)','stroke-width':'3','paint-order':'stroke','stroke-linejoin':'round'});
+        t1.textContent=ln;
+        lg.appendChild(t1);
+      });
+      if(showCnt){
+        var t2=svgNode('text',{x:cx.toFixed(1),y:(startY+lines.length*lh+3).toFixed(1),'text-anchor':'middle','font-family':'var(--latin)','font-size':sr>=46?14.5:12.5,
+          style:'font-variant-numeric:lining-nums tabular-nums',fill:'var(--ivory-sub)',stroke:'var(--ivory-hi)','stroke-width':'2.5','paint-order':'stroke'});
+        t2.textContent=String(n.totalCount);
+        lg.appendChild(t2);
+      }
+      lLayer.appendChild(lg);
+    }
+  });
+  svgEl.appendChild(cLayer);svgEl.appendChild(lLayer);
+}
+
+var expandedNodeId=null;
+function zoomTo(target,instant){
+  focusNode=target;selectedNode=target;expandedNodeId=null;hoverEl.hidden=true;
+  var end={x:target.x,y:target.y,r:target.r};
+  cancelAnimationFrame(animId);
+  var rm=matchMedia('(prefers-reduced-motion:reduce)').matches;
+  if(instant||rm){view=end;renderDetail();drawPack();return}
+  var start={x:view.x,y:view.y,r:view.r},t0=performance.now(),dur=300;
+  renderDetail();
+  (function tick(now){
+    var p=Math.max(0,Math.min(1,(now-t0)/dur)),e=1-Math.pow(1-p,3);
+    view={x:start.x+(end.x-start.x)*e,y:start.y+(end.y-start.y)*e,r:start.r+(end.r-start.r)*e};
+    drawPack();
+    if(p<1)animId=requestAnimationFrame(tick);
+  })(t0);
+}
+
+function renderDetail(){
+  crumbsEl.textContent='';
+  var chain=ancestors(focusNode);
+  chain.forEach(function(nd,idx){
+    if(idx>0){var sp=document.createElement('span');sp.className='sep';sp.setAttribute('aria-hidden','true');sp.textContent='›';crumbsEl.appendChild(sp)}
+    var bt=document.createElement('button');bt.type='button';bt.textContent=nd.name;
+    if(idx===chain.length-1)bt.setAttribute('aria-current','location');
+    else bt.addEventListener('click',function(){zoomTo(nd,false)});
+    crumbsEl.appendChild(bt);
+  });
+  resetBtn.hidden=focusNode===rootNode;
+  hintEl.textContent=focusNode===rootNode?'円を押すと中へ拡大します':'さらに子円へ拡大・外余白かパンくずで上へ戻ります';
+
+  statsEl.textContent='';
+  var isRoot=focusNode===rootNode;
+  var sc=isRoot&&Number.isFinite(payload.totalCats)?payload.totalCats:focusNode.catCount;
+  var si=isRoot&&Number.isFinite(payload.totalInsights)?payload.totalInsights:focusNode.insightCount;
+  var st=isRoot&&Number.isFinite(payload.totalTopics)?payload.totalTopics:focusNode.totalCount;
+  [['棚',sc,''],['洞察',si,'accent-n'],['トピック',st,'']].forEach(function(row){
+    var wrap=document.createElement('span');wrap.appendChild(document.createTextNode(row[0]));
+    var bEl=document.createElement('b');if(row[2])bEl.className=row[2];bEl.textContent=String(row[1]);
+    wrap.appendChild(bEl);statsEl.appendChild(wrap);
+  });
+
+  var target=selectedNode||focusNode;
+  dTitle.textContent=target===rootNode?'全体の内訳':target.name;
+  var tTotal=target===rootNode&&Number.isFinite(payload.totalTopics)?payload.totalTopics:target.totalCount;
+  var iTotal=target===rootNode&&Number.isFinite(payload.totalInsights)?payload.totalInsights:target.insightCount;
+  var childSum=target.children.reduce(function(s,c){return s+c.totalCount},0);
+  var overlapNote=target!==rootNode&&target.children.length>1&&childSum>tTotal?'（重複所属あり）':'';
+  dMeta.textContent=tTotal+' 件'+overlapNote+(iTotal?' · 洞察 '+iTotal+' 件':'');
+  dDesc.textContent=target.desc||'';
+
+  dLifted.textContent='';
+  if(target.insights.length){
+    dLifted.hidden=false;
+    target.insights.forEach(function(ins){
+      var bt=document.createElement('button');bt.type='button';bt.className='map-lifted-btn';
+      var left=document.createElement('span');
+      var kEl=document.createElement('span');kEl.className='map-lifted-k';kEl.textContent='引き上げた共通原理';
+      var tEl=document.createElement('span');tEl.className='map-lifted-t';tEl.textContent=ins.title;
+      left.append(kEl,tEl);
+      var mEl=document.createElement('span');mEl.className='map-lifted-m';mEl.textContent=ins.meta+(ins.stale?' · '+ins.stale:'');
+      bt.append(left,mEl);
+      bt.addEventListener('click',function(){dispatchEvent(new CustomEvent('imogui:open-hash',{detail:{hash:'#doc/'+ins.doc}}))});
+      dLifted.appendChild(bt);
+    });
+  }else{dLifted.hidden=true}
+
+  dChildren.textContent='';
+  var hasRows=false;
+  if(target.children.length){
+    hasRows=true;
+    target.children.forEach(function(ch){
+      var li=document.createElement('li'),bt=document.createElement('button');bt.type='button';
+      var nm=document.createElement('span');nm.className='nm';
+      if(ch.insights.length>0){var dot=document.createElement('i');dot.className='map-dot accent';dot.setAttribute('aria-hidden','true');nm.appendChild(dot)}
+      var txt=document.createElement('span');txt.textContent=ch.name;nm.appendChild(txt);
+      var cnt=document.createElement('span');cnt.className='cnt';cnt.textContent=String(ch.totalCount);
+      bt.append(nm,cnt);
+      bt.addEventListener('click',function(){
+        if(ch.children.length){zoomTo(ch,false);dTitle.focus({preventScroll:true})}
+        else{selectedNode=ch;expandedNodeId=null;renderDetail();drawPack();dTitle.focus({preventScroll:true})}
+      });
+      li.appendChild(bt);dChildren.appendChild(li);
+    });
+  }
+  if(target.topics.length){
+    hasRows=true;
+    var limit=expandedNodeId===target.id?target.topics.length:24;
+    target.topics.slice(0,limit).forEach(function(tp){
+      var li=document.createElement('li'),bt=document.createElement('button');bt.type='button';
+      var nm=document.createElement('span');nm.className='nm';
+      if(tp.doc){var dot=document.createElement('i');dot.className='map-dot accent';dot.setAttribute('aria-hidden','true');nm.appendChild(dot)}
+      var txt=document.createElement('span');txt.textContent=tp.title;nm.appendChild(txt);
+      bt.appendChild(nm);
+      bt.addEventListener('click',function(){
+        var h=tp.doc?'#doc/'+tp.doc:'#t-'+tp.slug;
+        dispatchEvent(new CustomEvent('imogui:open-hash',{detail:{hash:h}}));
+      });
+      li.appendChild(bt);dChildren.appendChild(li);
+    });
+    if(target.topics.length>limit){
+      var mli=document.createElement('li');mli.className='map-more-row';
+      var mbt=document.createElement('button');mbt.type='button';mbt.className='map-more';
+      mbt.textContent='ほか '+(target.topics.length-limit)+' 件を表示';
+      mbt.addEventListener('click',function(){expandedNodeId=target.id;renderDetail()});
+      mli.appendChild(mbt);dChildren.appendChild(mli);
+    }
+  }
+  dChildren.hidden=!hasRows;
+
+  if(target.insights.length){
+    var topIns=target.insights[0];
+    dCta.hidden=false;
+    dCta.textContent='『'+topIns.title+'』を開く';
+    dCta.onclick=function(){dispatchEvent(new CustomEvent('imogui:open-hash',{detail:{hash:'#doc/'+topIns.doc}}))};
+    dFoot.textContent='洞察レポートを開き、左下の戻るボタンで元トピック一覧へ戻れます';
+  }else if(target!==rootNode&&!target.muted){
+    dCta.hidden=false;
+    dCta.textContent='『'+target.name+'』で左目録を絞り込む';
+    dCta.onclick=function(){dispatchEvent(new CustomEvent('imogui:filter-category',{detail:{query:target.name}}))};
+    dFoot.textContent='左サイドバーを該当カテゴリのトピックへ絞り込みます';
+  }else{
+    dCta.hidden=true;
+    dFoot.textContent=target.muted?'物理フォルダは動かさず、まとまりが見えた順に棚へ仕分けます':'円を押すと該当の棚へ拡大します';
+  }
+}
+
+svgEl.addEventListener('pointermove',function(e){
+  if(e.pointerType==='touch')return;
+  var cid=e.target&&e.target.getAttribute?e.target.getAttribute('data-nid'):null;
+  if(!cid){hoverEl.hidden=true;return}
+  var n=nodeMap[cid];
+  if(!n||n===focusNode){hoverEl.hidden=true;return}
+  var r=stageEl.getBoundingClientRect();
+  var x=Math.max(70,Math.min(r.width-70,e.clientX-r.left)),y=Math.max(36,e.clientY-r.top-10);
+  hoverEl.style.left=x+'px';hoverEl.style.top=y+'px';
+  hoverEl.textContent='';
+  hoverEl.appendChild(document.createTextNode(n.name));
+  var sp=document.createElement('span');sp.textContent=String(n.totalCount);hoverEl.appendChild(sp);
+  hoverEl.hidden=false;
+});
+svgEl.addEventListener('pointerleave',function(){hoverEl.hidden=true});
+svgEl.addEventListener('click',function(e){
+  var cid=e.target&&e.target.getAttribute?e.target.getAttribute('data-nid'):null;
+  if(!cid){if(focusNode&&focusNode.parent)zoomTo(focusNode.parent,false);return}
+  var n=nodeMap[cid];if(!n)return;
+  if(n.children.length){
+    if(n===focusNode){
+      if(selectedNode&&selectedNode!==focusNode){selectedNode=focusNode;expandedNodeId=null;renderDetail();drawPack()}
+      else if(n.parent){zoomTo(n.parent,false)}
+    }else{zoomTo(n,false)}
+  }else{selectedNode=n;expandedNodeId=null;renderDetail();drawPack()}
+});
+resetBtn.addEventListener('click',function(){zoomTo(rootNode,false)});
+document.addEventListener('keydown',function(e){
+  if(e.key!=='Escape'||!focusNode||!focusNode.parent)return;
+  if(!document.body.classList.contains('shelf-imogui')||document.body.classList.contains('doc'))return;
+  if(document.querySelector('dialog[open]')||document.querySelector('.topic.on'))return;
+  var ae=document.activeElement;
+  if(ae&&(ae.id==='find'||ae.tagName==='INPUT'||ae.tagName==='TEXTAREA'))return;
+  e.preventDefault();zoomTo(focusNode.parent,false);
+});
+
+rootNode=enrich(payload.root,null,0);
+layoutPack(rootNode);
+assignAbs(rootNode,0,0);
+zoomTo(rootNode,true);
+if(window.ResizeObserver)new ResizeObserver(function(){if(stageEl.clientWidth>0)drawPack()}).observe(stageEl);
+})();"""
+FEATURE_JS = FEATURE_JS + "\n" + MAP_JS
+
+# サーバーに届かないとき、service worker（sw_js）が本体の代わりに返す1枚（2026-10-25 ユーザーの指摘「止まっているときの代わりの画面を端末に置いておく仕組み　ほしいね」）。
 # 起動したときにサーバーが止まっていると、手前の Tailscale が中身の無い 502 を返し、本体ごと白い画面になった。
 # 見た目は文書の札と同じ象牙の紙をコルク板に1枚置く。5秒ごとに窓口の manifest へ問い合わせ、返事があれば読み直す
-# （かしぇが「自動でつなぎ直す」を選んだ）。service worker は合言葉なしで配るので、調査の題・中身・合言葉は入れない
+# （ユーザーが「自動でつなぎ直す」を選んだ）。service worker は合言葉なしで配るので、調査の題・中身・合言葉は入れない
 OFFLINE_JS = ("(function(){var b=document.querySelector('.acts button'),busy=false;"
               "b.addEventListener('click',function(){location.reload()});"
               # 眠っている PC は接続を拒まず黙るので、1回の問い合わせは4秒で打ち切り、重ねて出さない。
@@ -1733,7 +2797,7 @@ def offline_html() -> str:
     """代わりの画面。見出しと説明は @@H@@・@@LEAD@@、窓口の置き場所は @@SCOPE@@ のまま返し、service worker が入れる"""
     js_hash = "'sha256-" + base64.b64encode(hashlib.sha256(OFFLINE_JS.encode()).digest()).decode() + "'"
     csp = ("default-src 'none'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; "
-           f"img-src data:; connect-src 'self'; script-src {js_hash}")
+           f"img-src data:; connect-src 'self'; base-uri 'none'; script-src {js_hash}")
     css = (f':root{{{palette.css_vars(palette.DASH)}--head:{THEME["head"]},"Hiragino Mincho ProN","Yu Mincho",serif;'
            '--serif:"Noto Serif JP","Hiragino Mincho ProN","Yu Mincho",serif;color-scheme:dark}'
            "*{box-sizing:border-box}html,body{margin:0}"
@@ -1757,7 +2821,7 @@ def offline_html() -> str:
            ".acts{margin-top:16px}"
            ".btn{min-height:40px;padding:0 18px;border-radius:99px;border:1px solid var(--side-bg);background:var(--side-bg);color:var(--ivory);"
            "font:600 .92rem/1 var(--head);letter-spacing:.06em;cursor:pointer;transition:transform .15s}"
-           ".btn:active{transform:scale(.96)}.btn:focus-visible{outline:2px solid var(--beni);outline-offset:2px}"
+           ".btn:active{transform:scale(.96)}.btn:focus-visible{outline:2px solid var(--p-src);outline-offset:2px}"
            "@media (prefers-reduced-motion:reduce){.in{animation:none}.bar::before{animation:none;left:34%}.btn{transition:none}}")
     return (f'<!doctype html>\n<html lang="ja"><head><meta charset="utf-8">'
             f'<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">\n'
@@ -1828,7 +2892,7 @@ def title_of(t: dict) -> str:
     return t.get("title") or t["question"] or t["slug"]
 
 
-def topic_html(t: dict) -> str:
+def topic_html(t: dict, cat_paths: list[str] | None = None, linked_insights: list[dict] | None = None, *, bundled: bool = False) -> str:
     run = t["run"] or {}
     rounds = "記録なし" if t["rounds"] is None else f"{t['rounds']} 周"
     # 台帳の値は、数えた値と食い違うときだけ短く添える（説明は #guide の節に置く）。
@@ -1844,7 +2908,9 @@ def topic_html(t: dict) -> str:
     facts = [("日付", esc(t["date"] or "記録なし")), ("周回数", rounds), ("原文", srcs),
              ("終了理由", (f'<span class="chip {reason_cls(t)}">{esc(t["reason_class"])}</span> '
                                     + esc(t["reason"])) if t["reason"] else "記録なし")]
-    # 台帳の列名は「感覚と合った？」のまま。画面では誰の答えかが分かる名前で出す（2026-10-22 かしぇ）
+    if cat_paths:
+        facts.append(("カテゴリ", " ／ ".join(esc(p) for p in cat_paths)))
+    # 台帳の列名は「感覚と合った？」のまま。画面では誰の答えかが分かる名前で出す（2026-10-22 ユーザーの指摘）
     if run.get("感覚と合った？"):
         facts.append(("ユーザーの反応", esc(run["感覚と合った？"])))
     if t["searches"] is not None:
@@ -1854,7 +2920,7 @@ def topic_html(t: dict) -> str:
         facts.append(("検索と取得", line))
     else:
         facts.append(("検索と取得", "記録なし"))
-    # 紙面の「← ホームへ」は置かない。ホームへはロゴで戻る（2026-10-22 かしぇ「ホームへ　のリンク廃止」）
+    # 紙面の「← ホームへ」は置かない。ホームへはロゴで戻る（2026-10-22 ユーザーの指摘「ホームへ　のリンク廃止」）
     out = [f'<section class="topic {reason_cls(t)}" id="t-{esc(t["slug"])}">',
            f"<h2>{esc(title_of(t))}</h2>",
            # 題を見出しにしたときは、問いの全文を見出しのすぐ下に出す（問いは調べる範囲を決める文なので削らない）
@@ -1862,10 +2928,27 @@ def topic_html(t: dict) -> str:
            f'<p class="note">{esc(t["slug"])}</p>',
            '<div class="card"><dl class="facts">' + "".join(f"<dt>{k}</dt><dd>{v}</dd>" for k, v in facts) + "</dl></div>"]
     if t["docs"]:
+        stale_html = ""
+        primary = primary_doc_of(t)
+        if t.get("insight_stale"):
+            doc_name = "統合ビュー" if primary == "view.html" else "洞察レポート"
+            stale_html = (f'<p class="note stale-note">{doc_name}生成後に原文が更新されています（{esc(stale_label(t))}・'
+                          f'生成時 {t["insight_snap_count"]} 本 → 現在 {t["insight_cur_count"]} 本）。'
+                          f'{regenerate_hint(primary)}</p>')
+        # 洞察レポートが主の文書でも、同居する統合ビューだけが古いことがある
+        if t.get("view_stale") and primary != "view.html":
+            stale_html += ('<p class="note stale-note">統合ビュー（view.html）生成後に原文が更新されています。'
+                           f'{regenerate_hint("view.html")}</p>')
+        def doc_ref(name: str) -> str:
+            return f"{name}.html" if bundled and name.endswith(".md") else name
         out.append('<div class="card"><h3>文書</h3><div class="docs">'
                    # data-doc があれば、スクリプトがダッシュボードの本体の枠に開く。動かないときは href の別ページで開く
-                   + "".join(f'<a href="{esc(t["slug"])}/{esc(name)}" data-doc="{esc(t["slug"])}/{esc(name)}">{esc(label)}</a>'
-                             for name, label in t["docs"]) + "</div></div>")
+                   + "".join(f'<a href="{esc(t["slug"])}/{esc(doc_ref(name))}" data-doc="{esc(t["slug"])}/{esc(doc_ref(name))}">{esc(label)}</a>'
+                             for name, label in t["docs"]) + f"</div>{stale_html}</div>")
+    if linked_insights:
+        out.append('<div class="card"><h3>このトピックを含む横断洞察</h3><div class="docs">'
+                   + "".join(f'<a href="{esc(ins["doc_prefix"])}/insight.html" data-doc="{esc(ins["doc_prefix"])}/insight.html">{esc(ins["title"])}</a>'
+                             for ins in linked_insights) + "</div></div>")
     if t["claims"]:
         out.append('<div class="card"><h3>調査の論点</h3><ul class="claims">'
                    + "".join(f"<li>{status_chip(s)}<span>{esc(c)}</span></li>" for c, s in t["claims"]) + "</ul></div>")
@@ -1876,11 +2959,49 @@ def topic_html(t: dict) -> str:
     return "\n".join(out)
 
 
-# 説明の節に載せる画面の図（make_guide_shots.py が架空の調査を撮って作る）。
+def insight_detail_html(ins: dict, topic_titles: dict[str, str], *, bundled: bool = False) -> str:
+    """横断・親カテゴリ洞察（insights/<slug>/）の詳細カード。戻る HUD の着地先と元トピックへの導線を持つ。"""
+    facts = [("日付", esc(ins["date"] or "記録なし"))]
+    if ins["category_path"]:
+        facts.append(("カテゴリ", esc(ins["category_path"])))
+    facts.append(("材料トピック", f"{len(ins['topics'])} 件"))
+    if ins["thesis"]:
+        facts.append(("中心の結論", esc(ins["thesis"])))
+    out = [f'<section class="topic cross" id="i-{esc(ins["slug"])}">',
+           f"<h2>{esc(ins['title'])}</h2>",
+           *([f'<p class="question">{esc(ins["question"])}</p>'] if ins["question"] and ins["question"] != ins["title"] else []),
+           f'<p class="note">{esc(ins["doc_prefix"])}</p>',
+           '<div class="card"><dl class="facts">' + "".join(f"<dt>{k}</dt><dd>{v}</dd>" for k, v in facts) + "</dl></div>"]
+    stale_html = ""
+    if ins["missing_topics"]:
+        stale_html = (f'<p class="note stale-note">参照元のトピックが見つかりません（{esc(", ".join(ins["missing_topics"]))}）。'
+                      '確認のうえ imogui で再生成してください。</p>')
+    elif ins["insight_stale"]:
+        stale_html = (f'<p class="note stale-note">洞察レポート生成後に材料トピックの原文が更新されています（{esc(stale_label(ins))}・'
+                      f'生成時 {ins["insight_snap_count"]} 本 → 現在 {ins["insight_cur_count"]} 本）。'
+                      '反映するには imogui で再生成してください。</p>')
+    def ins_doc_ref(name: str) -> str:
+        return f"{name}.html" if bundled and name.endswith(".md") else name
+    out.append('<div class="card"><h3>文書</h3><div class="docs">'
+               + "".join(f'<a href="{esc(ins["doc_prefix"])}/{esc(ins_doc_ref(name))}" data-doc="{esc(ins["doc_prefix"])}/{esc(ins_doc_ref(name))}">{esc(label)}</a>'
+                         for name, label in ins["docs"]) + f"</div>{stale_html}</div>")
+    if ins["topics"]:
+        links = []
+        for slug in ins["topics"]:
+            if slug in topic_titles:
+                links.append(f'<a href="#t-{esc(slug)}">{esc(topic_titles[slug])}</a>')
+            else:
+                links.append(f'<span class="chip none">{esc(slug)}（不在）</span>')
+        out.append('<div class="card"><h3>材料にした調査トピック</h3><div class="docs">' + "".join(links) + "</div></div>")
+    out.append("</section>")
+    return "\n".join(out)
+
+
+# 説明の節に載せる画面の図（tools/make_guide_shots.py が架空の調査を撮って作る）。
 # 番号は絵の中の印と同じ。意味は絵のすぐ下に文字で書く（絵と説明を離すと、見比べる手間が増える）
 # 説明の節に載せる画面の図の、画面ごとの部品・番号・説明。スマホとパソコンの図はどちらもこの表から作る
-# （make_guide_shots.py が架空の調査を撮り、ここの部品に印を重ねる）。端末ごとに書き分けると、
-# 指す部品と番号がずれた（2026-10-22 かしぇ「スマホとＰＣで解説している内容がバラついてるのがやばい」）。
+# （tools/make_guide_shots.py が架空の調査を撮り、ここの部品に印を重ねる）。端末ごとに書き分けると、
+# 指す部品と番号がずれた（2026-10-22 ユーザーの指摘「スマホとＰＣで解説している内容がバラついてるのがやばい」）。
 # 両方の端末にある部品は数字（4つ目の欄が空）で、どちらの組にも同じ番号と説明で載る。
 # 片方の端末にしか無い部品（スマホの ☰ と ×、パソコンのつまみ）は、その端末の組にだけ A・B の文字で載せる
 # （同「スマホの＝と×の説明はあるべき　そこは臨機応変でしょ」）。
@@ -1909,13 +3030,13 @@ def screen_parts(legend: list[tuple[str, str, str, str]], dev: str) -> list[tupl
 
 
 def shot_html(name: str, caption: str, legend: list[tuple[str, str, str, str]]) -> str:
-    """図を1枚、番号の説明と一緒に出す。絵が無ければ（make_guide_shots.py を回す前など）何も出さない"""
+    """図を1枚、番号の説明と一緒に出す。絵が無ければ（tools/make_guide_shots.py を回す前など）何も出さない"""
     png = LOGO.with_name(name)
     if not png.is_file():
         return ""
     src = "data:image/webp;base64," + base64.b64encode(png.read_bytes()).decode()
     items = "".join(f'<li><span class="n{"" if n.isdigit() else " only"}">{esc(n)}</span>{esc(t)}</li>' for _, n, t, _ in legend)
-    # 題 → 図 → 番号の説明の順。何の画面かを先に読んでから図を見る（2026-10-22 かしぇ「ガメンタイトル→スクショ→解説がいいな」）
+    # 題 → 図 → 番号の説明の順。何の画面かを先に読んでから図を見る（2026-10-22 ユーザーの指摘「ガメンタイトル→スクショ→解説がいいな」）
     return (f'<figure class="shot"><figcaption>{esc(caption)}</figcaption>'
             f'<img src="{src}" alt="{esc(caption)}。番号の印は下の説明と対応しています" loading="lazy"><ol class="legend">{items}</ol></figure>')
 
@@ -1933,7 +3054,7 @@ REASON_MEANING = {
 
 def sentence_lines(markup: str) -> str:
     """説明の文の形をそろえる。項目の最後の文に句点が無ければ付け（同「。をさいごにつけてない部分はつける」）、
-    文の終わり（。）ごとに改行を入れて1文ずつ行に分ける（同「ヘルプ画面の改行が　もっとしていいとおもう」・ja-writing の改行の段）。
+    文の終わり（。）ごとに改行を入れて1文ずつ行に分ける（同「ヘルプ画面の改行が　もっとしていいとおもう」）。
     タグの中（画像の alt など）と、図の番号の説明（ol.legend）には改行を入れない。番号1つの説明は短く、
     途中で折ると番号との対応が崩れて見えた（同「同じ数字の中なら改行しない」）"""
     markup = re.sub(r"([^。>\s])</li>", r"\1。</li>", markup)
@@ -1949,22 +3070,22 @@ def sentence_lines(markup: str) -> str:
 
 def guide_html(topics: list[dict]) -> str:
     """画面の説明（同じページの #guide の節）。数え方・分類の規則・操作をここに集め、ほかの画面には書かない。
-    別のファイルにするとページの読み込みで画面が一瞬白くなったので、同じページの中に置く（2026-10-21 かしぇ）。
+    別のファイルにするとページの読み込みで画面が一瞬白くなったので、同じページの中に置く（2026-10-21 ユーザーの指摘）。
 
     上から読めば、この画面が何のためにあるかから分かるように、全体から詳細へ並べる
-    （2026-10-22 かしぇ「そもそもこのアプリはなんなのか　というところから」「ただし認知負荷は削減」）。
+    （2026-10-22 ユーザーの指摘「そもそもこのアプリはなんなのか　というところから」「ただし認知負荷は削減」）。
     開いたまま読むのは、何の画面か・スキルのフロー・画面構成まで。操作・分類の表・集計方法は畳み、
-    要る人だけが開く（慣れた人には要らない説明を押しつけない・~/research/cognitive-load-dataviz）。
+    要る人だけが開く（慣れた人には要らない説明を押しつけない）。
     用語はスキルのフローの各段に「画面のどの項目に出るか」として添え、別の用語集は作らない（同じ説明を2か所に置かない）。
-    imozuru そのものの説明は置かない。この画面を開く人は imozuru を使っている（同日かしぇ「要らない」）。
-    文は「です・ます」で、和語に開いた言い方は熟語にする（同日かしぇ「日本語的に開かれた表現は積極的に熟語にする」）"""
+    imozuru そのものの説明は置かない。この画面を開く人は imozuru を使っている（同日ユーザーの指摘「要らない」）。
+    文は「です・ます」で、和語に開いた言い方は熟語にする（同日ユーザーの指摘「日本語的に開かれた表現は積極的に熟語にする」）"""
     n = len(topics)
     with_reason = sum(1 for t in topics if t["reason_class"] != "記録欠落")
     with_hosts = sum(1 for t in topics if t["hosts"])
     with_rounds = sum(1 for t in topics if t["rounds"] is not None)
     fetch_topics = [t for t in topics if t["fetch_ok"] is not None]
     # 分類と状態は、画面に出ているのと同じ札（.chip・status_chip）で見せる。名前の文字だけだと、画面のどれのことか照らし合わせにくい
-    # （2026-10-22 かしぇ「表示してるコンポーネントつかったほうがわかりやすくていい」）
+    # （2026-10-22 ユーザーの指摘「表示してるコンポーネントつかったほうがわかりやすくていい」）
     def reason_chip(label: str) -> str:
         return f'<span class="chip {reason_cls({"reason_class": label})}">{esc(label)}</span>'
     rules = "".join(f"<tr><td>{reason_chip(label)}</td><td>{esc(REASON_MEANING.get(label, ''))}</td><td>{esc('・'.join(words))}</td></tr>"
@@ -1979,15 +3100,15 @@ def guide_html(topics: list[dict]) -> str:
                           for dev in ("sp", "pc"))
     shots = "".join(f'<details class="more" data-dev="{dev}" open><summary>{label}</summary><div class="more-body">{html_}</div></details>'
                     for dev, label, html_ in (("sp", "スマホの画面", shots_sp), ("pc", "パソコンの画面", shots_pc)) if html_)
-    parts = ('<ul class="parts"><li><b>ホーム</b>最初に表示される画面です。全トピックの集計として、終了理由・原文の取得元・周回数の内訳を並べます</li>'
-             '<li><b>サイドバー</b>トピックを新しい順に並べます。パソコンでは常に表示し、スマホでは左上のボタンで表示します。左端の色の帯は終了理由の分類です</li>'
-             '<li><b>トピック詳細</b>サイドバーで選択したトピックの記録と文書です</li></ul>')
+    parts = ('<ul class="parts"><li><b>ホーム</b>最初に表示される画面です。imozuru では全トピックの集計（終了理由・原文の取得元・周回数）を並べ、imogui へ切り替えると階層ごとの知識の地図（ズーム包含円図譜）を表示します</li>'
+             '<li><b>サイドバー</b>トピックや洞察レポートを新しい順に並べます。上部の円形ボタンで imozuru（調査一覧）と imogui（洞察一覧）を切り替えられます。パソコンでは常に表示し、スマホでは左上のボタンで表示します</li>'
+             '<li><b>トピック詳細</b>サイドバーで選択したトピックや横断洞察の記録と文書です</li></ul>')
 
     def more(summary: str, body: str) -> str:
         return f'<details class="more"><summary>{summary}</summary><div class="more-body">{body}</div></details>'
 
     # 段は SKILL.md の「流れ」の 0〜4 と同じ番号と順にする。あとで SKILL.md を読む人が対応を取れるように
-    # （2026-10-22 かしぇ「調べものの流れ　←スキルのフロー　とか　がいいかも」）
+    # （2026-10-22 ユーザーの指摘「調べものの流れ　←スキルのフロー　とか　がいいかも」）
     flow = "".join(f"<li><div class=\"flow-step\">{esc(step)}。<span class=\"to\">{esc(item)}</span></div></li>" for step, item in (
         ("調査する疑問と、回答に必要な論点を3〜6個決定します。論点は「定番の手法は何か」「どこで失敗するか」のように、疑問を分割した小さな設問です", "調査の論点"),
         ("その分野の用語・人物・媒体を探索し、地図（map.md）に記録します。ここまでを0周目と呼びます", "文書の map.md"),
@@ -1995,15 +3116,17 @@ def guide_html(topics: list[dict]) -> str:
         ("各周の終了時に、継続か終了かを判断します。全論点に原文が付く、新規の資料が出現しなくなる、などの条件で終了します", "終了理由"),
         ("原文の抜き書きと、解説付きの詳細レポートを作成して提出し、結果が感覚と合致したかを依頼者に確認します", "文書・ユーザーの反応")))
     ops_sp = ("<li>サイドバーは、左上のボタンを押すか、本文を右へスワイプすると表示されます。左へスワイプするか、暗転した本文を押すと閉じます</li>"
-              "<li>サイドバー上部の検索欄は、題名・疑問・用語・人物・媒体を対象に検索します。ひらがなやローマ字でも一致します</li>"
+              "<li>サイドバー上部の円形ボタンを押すと、imozuru（調査一覧）と imogui（洞察一覧・知識の地図）を切り替えられます</li>"
+              "<li>サイドバー上部の検索欄は、題名・疑問・用語・人物・媒体・カテゴリを対象に検索します。ひらがなやローマ字でも一致します</li>"
               "<li>サイドバーのページは、サイドバー表示中の右端の帯にある、× の下のボタンで送ります。サイドバーを上下にスワイプしても送れます（上へスワイプで次のページ）。番号を押すと直接入力できます</li>"
               "<li>画面の最上部で下へ引くと、記録を再読み込みします</li>"
               "<li>文書はトピック詳細の枠内に表示されます。左下のボタンでトピック詳細へ戻ります</li>")
     ops_pc = ("<li>サイドバー右端のつまみをドラッグすると幅を調整でき、押すと折り畳みます</li>"
+              "<li>サイドバー上部の円形ボタンを押すと、imozuru（調査一覧）と imogui（洞察一覧・知識の地図）を切り替えられます</li>"
               "<li>サイドバーのページは、サイドバー下端のボタンか、サイドバーの上でのホイール操作で送ります。番号を押すと直接入力できます</li>"
-              "<li>サイドバー上部のロゴを押すと、ホームへ移動します</li>"
+              "<li>サイドバー上部のロゴを押すと、ホーム（imogui 棚では知識の地図）へ移動します</li>"
               "<li>配信した画面（<code>--serve</code>）を Chrome か Edge で開くと、右上の入れるボタンでアプリとして入れられます。タスクバーやスタートメニューから、ブラウザを開かずに起動できます</li>")
-    # 両方の端末に共通の操作（2026-10-25 かしぇ「pdf出力」「フィードバック、レビュー送るモーダル」）
+    # 両方の端末に共通の操作（2026-10-25 ユーザーの指摘「pdf出力」「フィードバック、レビュー送るモーダル」）
     ops_both = ("<li>文書の表示中は、左下の2つ目のボタンで、その文書を PDF で保存（印刷）できます。根拠の引用は開いた状態で印刷されます</li>"
                 + ("<li>右上の吹き出しのボタンから、作者へ感想・要望を送れます。送るのは書いた内容とバージョン・ブラウザの種類だけです</li>" if feedback_form() else ""))
     ops_sp += ops_both
@@ -2022,7 +3145,7 @@ def guide_html(topics: list[dict]) -> str:
               f"<li>周回数: <code>log.md</code> の「N周目」の見出しと検索の記録から集計します。0周目（地図作成）は含みません。{n}件中 {with_rounds}件に記録があります</li>"
               f"<li>取得元: <code>map.md</code> の原文の表の URL を、媒体ごとに集計します。ホームには上位{SHOWN_HOSTS}件を表示します。{n}件中 {with_hosts}件に記録があります</li>"
               f"<li>検索と取得: <code>queries.jsonl</code> と <code>fetch-log.jsonl</code> から集計します。{fetch}</li>"
-              f"<li>終了理由・ユーザーの反応: 台帳（<code>--runs</code> で指定する <code>evals/runs.md</code>）から読み取ります。台帳に無いトピックは「記録欠落」「記録なし」となります。{n}件中 {with_reason}件に記録があります</li>"
+              f"<li>終了理由・ユーザーの反応: 実行台帳（<code>--runs</code> で指定する Markdown 表）から読み取ります。台帳に無いトピックは「記録欠落」「記録なし」となります。{n}件中 {with_reason}件に記録があります</li>"
               "<li>台帳記載の周回数・原文数が集計値と異なる場合のみ、括弧で台帳の値を併記します</li>"
               "<li>「記録なし」は、0 と区別するための表示です</li></ul>")
     return sentence_lines(f"""<h2><span lang="en">imozuru</span> 調査記録とは</h2>
@@ -2038,28 +3161,237 @@ def guide_html(topics: list[dict]) -> str:
 <p>PC で配信した画面を、スマホのブラウザで閲覧できます。</p>
 {more("手順", phone)}</div>
 <div class="card"><h3>分類と状態</h3>
-{more("終了理由の分類", f'<p>imozuru はトピックごとに、終了理由などを台帳（<code>evals/runs.md</code>）へ1行記録します。その「調査を区切った理由」の文に「判定語」のいずれかが含まれれば、その分類とします。上の行ほど優先して判定します。元の文は各トピック詳細に掲載しています。</p><div class="tablewrap"><table><thead><tr><th>分類</th><th>意味</th><th>判定語</th></tr></thead><tbody>{rules}</tbody></table></div>')}
+{more("終了理由の分類", f'<p>imozuru はトピックごとに、終了理由などを実行台帳（<code>--runs</code> で指定する Markdown 表）へ1行記録します。その「調査を区切った理由」の文に「判定語」のいずれかが含まれれば、その分類とします。上の行ほど優先して判定します。元の文は各トピック詳細に掲載しています。</p><div class="tablewrap"><table><thead><tr><th>分類</th><th>意味</th><th>判定語</th></tr></thead><tbody>{rules}</tbody></table></div>')}
 {more("調査の論点の状態", "<p>トピック詳細の「調査の論点」で、各論点の先頭に付く印です。</p>" + claims)}</div>
 <div class="card"><h3>集計方法</h3>
 <p>数値はすべて、各トピックのフォルダの記録から機械的に集計しています。</p>
 {more("項目別の集計方法", counts)}</div>""")
 
 
-def home_html(topics: list[dict]) -> str:
+def build_map_data(topics: list[dict], cats: dict[str, dict], cross_insights: list[dict]) -> dict:
+    """imogui 棚の知識の地図（ズーム包含円図譜）に渡す階層データを組み立てる。"""
+    topic_by_slug = {t["slug"]: t for t in topics}
+    cross_by_slug = {ins["slug"]: ins for ins in cross_insights}
+
+    # カテゴリ間のつながり（多重所属トピック共有＋横断洞察の共同材料）を集める
+    topic_members: dict[str, set[str]] = {}
+    for cid, entry in cats.items():
+        for slug in entry["topics"]:
+            if slug in topic_by_slug:
+                topic_members.setdefault(slug, set()).add(cid)
+    cat_links: dict[str, set[str]] = {cid: set() for cid in cats}
+    for members in topic_members.values():
+        if len(members) > 1:
+            for a in members:
+                for b in members:
+                    if a != b:
+                        cat_links[a].add(b)
+    for ins in cross_insights:
+        touched: set[str] = set()
+        for slug in ins["topics"]:
+            touched.update(topic_members.get(slug, ()))
+        for a in touched:
+            for b in touched:
+                if a != b:
+                    cat_links[a].add(b)
+
+    children_of: dict[str | None, list[str]] = {}
+    for cid, entry in cats.items():
+        parent = entry["parent"] if entry["parent"] in cats else None
+        children_of.setdefault(parent, []).append(cid)
+
+    assigned: set[str] = set()
+    used_cross: set[str] = set()
+
+    def cross_meta(ins: dict) -> str:
+        src_cnt = ins.get("insight_cur_count")
+        if src_cnt is None:
+            src_cnt = sum(topic_by_slug[s]["sources"] for s in ins["topics"] if s in topic_by_slug)
+        return f'{len(ins["topics"])} トピック · 原文 {src_cnt} 本' if src_cnt else f'{len(ins["topics"])} トピック'
+
+    def build_cat(cid: str, seen: set[str]) -> dict:
+        entry = cats[cid]
+        seen_next = seen | {cid}
+        child_ids = [ch for ch in children_of.get(cid, []) if ch not in seen_next]
+        direct_topics = []
+        ins_list = []
+        seen_ins: set[str] = set()
+        for ins_slug in entry["insights"]:
+            if ins_slug in cross_by_slug:
+                ins = cross_by_slug[ins_slug]
+                doc_id = f'{ins["doc_prefix"]}/insight.html'
+                if doc_id not in seen_ins:
+                    seen_ins.add(doc_id)
+                    used_cross.add(ins_slug)
+                    ins_list.append({
+                        "slug": ins["slug"],
+                        "title": ins["title"],
+                        "doc": doc_id,
+                        "meta": cross_meta(ins),
+                        "stale": stale_label(ins) if ins["insight_stale"] else "",
+                    })
+        # カテゴリに明示リンクされていない横断洞察でも category フィールド一致なら抽出する
+        for ins in cross_insights:
+            if ins.get("category") == cid:
+                doc_id = f'{ins["doc_prefix"]}/insight.html'
+                if doc_id not in seen_ins:
+                    seen_ins.add(doc_id)
+                    used_cross.add(ins["slug"])
+                    ins_list.append({
+                        "slug": ins["slug"],
+                        "title": ins["title"],
+                        "doc": doc_id,
+                        "meta": cross_meta(ins),
+                        "stale": stale_label(ins) if ins["insight_stale"] else "",
+                    })
+        for slug in entry["topics"]:
+            t = topic_by_slug.get(slug)
+            if not t:
+                continue
+            assigned.add(slug)
+            doc_path = f"{slug}/{primary_doc_of(t)}" if primary_doc_of(t) else None
+            direct_topics.append({"slug": slug, "title": title_of(t), "doc": doc_path})
+            if doc_path and doc_path not in seen_ins:
+                seen_ins.add(doc_path)
+                ins_list.append({
+                    "slug": slug,
+                    "title": title_of(t),
+                    "doc": doc_path,
+                    "meta": f'単一トピック · 原文 {t["sources"]} 本',
+                    "stale": stale_label(t) if topic_stale(t) else "",
+                })
+        return {
+            "id": cid,
+            "name": entry["name"],
+            "desc": entry["summary"],
+            "count": len(direct_topics),
+            "muted": False,
+            "insights": ins_list,
+            "links": sorted(cat_links.get(cid, ())),
+            "topics": direct_topics,
+            "children": [build_cat(ch, seen_next) for ch in child_ids],
+        }
+
+    root_children = [build_cat(cid, set()) for cid in children_of.get(None, [])]
+    # 未分類トピックは物理移動せず地図外縁の待機束として示す
+    unassigned_topics = []
+    unassigned_insights = []
+    for t in topics:
+        if t["slug"] in assigned:
+            continue
+        doc_path = f'{t["slug"]}/{primary_doc_of(t)}' if primary_doc_of(t) else None
+        unassigned_topics.append({"slug": t["slug"], "title": title_of(t), "doc": doc_path})
+        if doc_path:
+            unassigned_insights.append({
+                "slug": t["slug"],
+                "title": title_of(t),
+                "doc": doc_path,
+                "meta": f'単一トピック · 原文 {t["sources"]} 本',
+                "stale": stale_label(t) if topic_stale(t) else "",
+            })
+    if unassigned_topics:
+        root_children.append({
+            "id": ":unassigned",
+            "name": "未分類の束",
+            "desc": f"まだ棚へ仕分けていない {len(unassigned_topics)} トピック。まとまりが見えた順に棚へ加えます。",
+            "count": len(unassigned_topics),
+            "muted": True,
+            "insights": unassigned_insights,
+            "links": [],
+            "topics": unassigned_topics,
+            "children": [],
+        })
+
+    root_insights = []
+    for ins in cross_insights:
+        if ins["slug"] not in used_cross:
+            root_insights.append({
+                "slug": ins["slug"],
+                "title": ins["title"],
+                "doc": f'{ins["doc_prefix"]}/insight.html',
+                "meta": cross_meta(ins),
+                "stale": stale_label(ins) if ins["insight_stale"] else "",
+            })
+
+    insight_total = sum(1 for t in topics if primary_doc_of(t)) + len(cross_insights)
+    root_desc = (
+        f"分類済みの {len(cats)} 棚と未分類の束。気になる塊を押すと中へ拡大します。"
+        if cats else "棚はまだ未作成です。imogui の shelf で親子の棚を組むとここに階層が現れます。"
+    )
+    return {
+        "totalTopics": len(topics),
+        "totalInsights": insight_total,
+        "totalCats": len(cats),
+        "root": {
+            "id": ":root",
+            "name": "知識の地図",
+            "desc": root_desc,
+            "count": len(topics),
+            "muted": False,
+            "insights": root_insights,
+            "links": [],
+            "topics": [],
+            "children": root_children,
+        },
+    }
+
+
+def map_home_html(topics: list[dict], cats: dict[str, dict], cross_insights: list[dict]) -> str:
+    """imogui 棚のホーム（ズーム包含円図譜＋選択詳細札）。"""
+    data = build_map_data(topics, cats, cross_insights)
+    # ページ内の <script> タグ数を増やさず CSP 境界を保つため、JSON はエスケープ済みの data-map 属性に載せる
+    raw_json = esc(json.dumps(data, ensure_ascii=False))
+    return (
+        f'<section class="home-map" id="imogui-map" aria-label="知識の地図" data-map="{raw_json}">'
+        '<h1 class="sr">imogui 知識の地図</h1>'
+        '<div class="card">'
+        '<div class="map-head">'
+        '<nav class="map-crumbs" id="imogui-crumbs" aria-label="現在位置"></nav>'
+        '<div class="map-stats" id="imogui-stats"></div>'
+        '</div>'
+        '<div class="map-subbar">'
+        '<span id="imogui-hint">円を押すと中へ拡大します</span>'
+        '<div class="map-legend-items">'
+        '<span><i class="map-dot accent" aria-hidden="true"></i>共通原理あり</span>'
+        '<span><i class="map-dot rel" aria-hidden="true"></i>選択中の共有関係</span>'
+        '<span><i class="map-dot dashed" aria-hidden="true"></i>未分類の束</span>'
+        '</div>'
+        '</div>'
+        '<div class="map-stage" id="imogui-stage">'
+        '<svg class="imogui-svg" id="imogui-svg" viewBox="0 0 660 410" role="img" aria-label="ズーム包含円図譜"></svg>'
+        '<div class="map-hover" id="imogui-hover" hidden></div>'
+        '<button type="button" class="map-reset" id="imogui-reset" hidden>全体へ戻る</button>'
+        '</div>'
+        '</div>'
+        '<section class="card" aria-label="選択中の棚の詳細">'
+        '<div class="map-detail-head"><h2 id="imogui-d-title" tabindex="-1"></h2><span class="map-detail-meta" id="imogui-d-meta"></span></div>'
+        '<p class="map-detail-desc" id="imogui-d-desc"></p>'
+        '<div class="map-lifted-list" id="imogui-d-lifted" hidden></div>'
+        '<ul class="map-children" id="imogui-d-children" hidden></ul>'
+        '<div class="map-detail-act"><button type="button" class="btn pri" id="imogui-d-cta" hidden></button>'
+        '<span class="map-detail-foot" id="imogui-d-foot"></span></div>'
+        '</section>'
+        '</section>'
+    )
+
+
+def home_html(topics: list[dict], cross_insights: list[dict] | None = None) -> str:
     reasons = Counter(t["reason_class"] for t in topics if t["reason_class"] != "記録欠落").most_common()
     hosts = Counter(h for t in topics for h in t["hosts"])
     by_date = [t for t in topics if t["rounds"] is not None]
-    # 見出しは短い熟語にする（2026-10-21 かしぇ「画面に出すタイトルとしては冗長」）。
-    # 画面には数字と見出しだけを置き、数え方や分類の規則は #guide の節に書く（2026-10-21 かしぇ「長々と注釈や操作案内を書きたくない」）
-    # 調査と原文の総数は、ホームの最初の札に大きく置く（2026-10-22 かしぇ「ダッシュボード上の最初の大きな要素にする」）。
+    # 見出しは短い熟語にする（2026-10-21 ユーザーの指摘「画面に出すタイトルとしては冗長」）。
+    # 画面には数字と見出しだけを置き、数え方や分類の規則は #guide の節に書く（2026-10-21 ユーザーの指摘「長々と注釈や操作案内を書きたくない」）
+    # 調査と原文の総数は、ホームの最初の札に大きく置く（2026-10-22 ユーザーの指摘「ダッシュボード上の最初の大きな要素にする」）。
     # 前は頭の帯の小さな文字だった
     total_sources = sum(t["sources"] for t in topics)
+    insight_count = sum(1 for t in topics if primary_doc_of(t)) + len(cross_insights or [])
     out = ['<section class="home">',
            # 札の頭に画面の名前を置く。ロゴは一覧の上にしかなく、スマホでは一覧を開くまで何の画面か分からない
-           # （2026-10-22 かしぇ「この画面が何であるかを知らせるため」）
+           # （2026-10-22 ユーザーの指摘「この画面が何であるかを知らせるため」）
            '<div class="card tally"><h1 class="plate-name"><span lang="en">imozuru</span> 調査記録</h1>'
            f'<dl><div><dt>トピック</dt><dd><b>{len(topics)}</b>件</dd></div>'
-           f'<div><dt>原文</dt><dd><b>{total_sources}</b>本</dd></div></dl></div>',
+           f'<div><dt>原文</dt><dd><b>{total_sources}</b>本</dd></div>'
+           f'<div><dt>洞察</dt><dd><b>{insight_count}</b>件</dd></div></dl></div>',
            '<div class="card"><h3>終了理由</h3>',
            bars(reasons, head="分類", unit="件", colors=REASON_COLOR), "</div>",
            '<div class="card"><h3>取得元</h3>',
@@ -2093,10 +3425,13 @@ FIND_HTML = ('<label class="find"><svg class="lens" viewBox="0 0 24 24" width="1
 FIND_NONE = ('<div class="find-none" hidden><p>「<b class="nq"></b>」に当てはまるトピックはない</p>'
              '<p class="where">題名・疑問・読み・用語・人・媒体から探した</p><button type="button">検索語を消す</button></div>')
 
+SHELF_NONE = ('<div class="shelf-none" hidden><p>まだ洞察レポート（imogui）はない</p>'
+              '<p class="where">調査フォルダで imogui を実行するとここへ並ぶ</p><button type="button">imozuru の一覧へ戻る</button></div>')
+
 
 def pager_html(kind: str) -> str:
     """一覧のページ送り。PC は一覧の底に横並び（‹ 2 / 4 ›）、スマホは開いた一覧の右の細い帯に、
-    × の下へ縦に並べる（2026-10-22 かしぇ）。番号は押すと打ち込める。中身はスクリプトが入れる"""
+    × の下へ縦に並べる（2026-10-22 ユーザーの指摘）。番号は押すと打ち込める。中身はスクリプトが入れる"""
     prev, nxt = ("M15 6l-6 6 6 6", "M9 6l6 6-6 6") if kind == "pc" else ("M6 15l6-6 6 6", "M6 9l6 6 6-6")
     sep = '<span class="t">/ <span class="pg-t">1</span></span>' if kind == "pc" else '<span class="rule"></span><span class="t pg-t">1</span>'
     return (f'<nav class="pager {kind}" aria-label="サイドバーのページ"><button type="button" data-step="-1" aria-label="前のページ">{chevron(prev)}</button>'
@@ -2148,26 +3483,78 @@ def feedback_html(form: dict) -> str:
             f'<button class="x" type="button" aria-label="閉じる" data-close>{CLOSE_ICON}</button></div></dialog>')
 
 
-def render(topics: list[dict], root: Path, served: bool = False) -> str:
+def render(topics: list[dict], root: Path, served: bool = False, bundled: bool = False) -> str:
     """served は窓口（--serve）から返すとき。アプリとして入れる指定（manifest）を付ける。ファイルに書き出すページは入れられないので付けない"""
     form = feedback_form()
-    try:
-        logo = (LOGO_LIGHT if LOGO_LIGHT.is_file() else LOGO).read_text(encoding="utf-8")
-        logo = logo.replace("<svg ", '<svg role="img" aria-label="imozuru" ', 1)
-    except OSError:
-        logo = '<span class="ttl">imozuru</span>'  # 公開版の外で動かしたときなど、ロゴが無ければ文字で出す
-    # 検索の索引は項目ごとの属性に持たせる。data-s は題名の側（問い・slug・日付・理由・媒体のホスト）、
+    # 公開版の外で動かしたときなど、SVG が無ければ文字へフォールバックする
+    logo_imz = inline_svg(LOGO_LIGHT, LOGO, '<span class="ttl" aria-hidden="true">imozuru</span>', decorative=True)
+    logo_img = inline_svg(LOGO_IMOGUI_LIGHT, LOGO_IMOGUI, '<span class="ttl" aria-hidden="true">imogui</span>', decorative=True)
+    sym_imz = inline_svg(SYMBOL_LIGHT, None, '<span aria-hidden="true">Z</span>', decorative=True)
+    sym_img = inline_svg(SYMBOL_IMOGUI_LIGHT, None, '<span aria-hidden="true">G</span>', decorative=True)
+    cats = load_shelf(root)
+    cross_insights = collect_insights(root, cats)
+    topic_cats: dict[str, list[str]] = {}
+    for cid, entry in cats.items():
+        cpath = category_path(cats, cid)
+        if not cpath:
+            continue
+        for slug in entry["topics"]:
+            topic_cats.setdefault(slug, [])
+            if cpath not in topic_cats[slug]:
+                topic_cats[slug].append(cpath)
+    topic_cross: dict[str, list[dict]] = {}
+    for ins in cross_insights:
+        for slug in ins["topics"]:
+            topic_cross.setdefault(slug, []).append(ins)
+    topic_titles = {t["slug"]: title_of(t) for t in topics}
+    # 検索の索引は項目ごとの属性に持たせる。data-s は題名の側（問い・slug・日付・理由・媒体のホスト・カテゴリ）、
     # data-w は map.md の用語・人・媒体の箇条（当たったときに項目の下へ何で当たったかを出す）。map.md の文は他人が書いたものなので必ず esc を通す
-    items = "".join(
-        f'<li data-s="{esc(" ".join([t["slug"], title_of(t), t["question"], t["date"], t["reason_class"], *sorted(set(t["hosts"]))]))}" '
+    insight_count = sum(1 for t in topics if primary_doc_of(t)) + len(cross_insights)
+    brand_row = (
+        '<div class="brand-row">'
+        f'<a class="home-link" href="#" aria-label="imozuru ホームへ"><span class="lg" data-brand="imozuru">{logo_imz}</span>'
+        f'<span class="lg" data-brand="imogui">{logo_img}</span></a>'
+        f'<button type="button" class="shelf-toggle" id="shelf-toggle" data-shelf-toggle '
+        f'data-imozuru-count="{len(topics)}" data-imogui-count="{insight_count}" '
+        f'aria-label="imogui（洞察 {insight_count} 件）へ切り替え" data-tip="imogui · 洞察{insight_count}件">'
+        f'<span class="ico" data-to="imogui">{sym_img}</span>'
+        f'<span class="ico" data-to="imozuru">{sym_imz}</span>'
+        '<span class="pip" aria-hidden="true">⇄</span></button></div>'
+    )
+    find_html = FIND_HTML.replace(
+        'placeholder="トピック・用語・人・媒体"',
+        f'placeholder="{len(topics)} 件から検索"',
+        1,
+    )
+    cross_items = "".join(
+        f'<li data-kind="cross" data-slug="{esc(ins["doc_prefix"])}" data-insight="1" '
+        f'data-doc-target="{esc(ins["doc_prefix"])}/insight.html"'
+        + (' data-stale="1"' if ins["insight_stale"] else "")
+        + f' data-s="{esc(" ".join([ins["slug"], ins["title"], ins["question"], ins["date"], ins["category_path"], *ins["topics"]]))}" '
+        f'data-w="[]" data-r="">'
+        f'<a class="rc1" href="#i-{esc(ins["slug"])}"><span class="q">{esc(ins["title"])}</span>'
+        f'<span class="m">{esc(ins["date"] or "日付なし")}'
+        + (f'<span class="chip cross">{esc(ins["category_path"])}</span>' if ins["category_path"] else f'<span class="chip cross">横断 {len(ins["topics"])}件</span>')
+        + (f'<span class="chip stale">{esc(stale_label(ins))}</span>' if ins["insight_stale"] else "")
+        + '</span></a></li>' for ins in cross_insights)
+    items = cross_items + "".join(
+        f'<li data-slug="{esc(t["slug"])}"'
+        + (f' data-insight="1" data-doc-target="{esc(t["slug"])}/{esc(primary_doc_of(t))}"' if primary_doc_of(t) else "")
+        + (' data-stale="1"' if topic_stale(t) else "")
+        + f' data-s="{esc(" ".join([t["slug"], title_of(t), t["question"], t["date"], t["reason_class"], *sorted(set(t["hosts"])), *topic_cats.get(t["slug"], [])]))}" '
         f'data-w="{esc(json.dumps(t.get("words", []), ensure_ascii=False))}" data-r="{esc(t.get("reading", ""))}">'
         f'<a class="{reason_cls(t)}" href="#t-{esc(t["slug"])}"><span class="q">{esc(title_of(t))}</span>'
         f'<span class="m">{esc(t["date"] or "日付なし")}<span class="chip {reason_cls(t)}">'
-        f'{esc(t["reason_class"])}</span></span></a></li>' for t in topics)
+        f'{esc(t["reason_class"])}</span>'
+        + (f'<span class="chip stale">{esc(stale_label(t))}</span>' if topic_stale(t) else "")
+        + '</span></a></li>' for t in topics)
     # 選んでいる調査を一覧で示す。開いている札（スクリプトが動くときは印 .on、動かないときは :target）を :has() で一覧へ伝える
     current = "".join(f'body:not(.js) .layout:has(#t-{t["slug"]}:target) aside a[href="#t-{t["slug"]}"],'
                       f'body.js .layout:has(#t-{t["slug"]}.on) aside a[data-href="#t-{t["slug"]}"]'
                       "{background:color-mix(in oklch,var(--glass) 9%,transparent)}" for t in topics if SLUG.fullmatch(t["slug"]))
+    current += "".join(f'body:not(.js) .layout:has(#i-{ins["slug"]}:target) aside a[href="#i-{ins["slug"]}"],'
+                       f'body.js .layout:has(#i-{ins["slug"]}.on) aside a[data-href="#i-{ins["slug"]}"]'
+                       "{background:color-mix(in oklch,var(--glass) 9%,transparent)}" for ins in cross_insights if SLUG.fullmatch(ins["slug"]))
     body = [f'<header><button class="menu" type="button" aria-controls="side" aria-expanded="false" aria-label="サイドバー"><span></span></button>'
             f'{pager_html("sp")}</header>',
             # 右上のボタンの列。入れるボタンはスクリプトが窓口で開いたときだけ出す。送るボタンは送り先のフォームがあるときだけ置く
@@ -2176,16 +3563,18 @@ def render(topics: list[dict], root: Path, served: bool = False) -> str:
             + (f'<button class="tbtn fb" id="fb" type="button" aria-haspopup="dialog" aria-label="感想・要望を送る" data-tip="感想・要望を送る">{FEEDBACK_ICON}</button>' if form else "")
             + f'<a class="tbtn help" href="#guide" aria-label="ヘルプ" data-tip="ヘルプ">{HELP_ICON}</a></div>',
             # 文書を本体の枠に開いているときだけ出す戻るボタン。行き先（その文書の調査の札）はスクリプトが入れる
-            # （2026-10-22 かしぇ「戻るHUDは要るね　そのレポートの所属する項目に戻りたい時が絶対ある」）
+            # （2026-10-22 ユーザーの指摘「戻るHUDは要るね　そのレポートの所属する項目に戻りたい時が絶対ある」）
             f'<a class="imz-hud dochud" href="#" aria-label="このトピックの記録へ戻る">{HUD_ICON}</a>',
             f'<button class="imz-hud docprint" type="button" aria-label="この文書を PDF で保存（印刷）">{PRINT_ICON}</button>', PTR_ICON,
             '<div class="layout">',
             # ロゴの帯と一覧は .side-in で包む。スマホで開閉するとき、中身を1つの塊として奥へ下げ・手前へ出す
-            f'<div class="side" id="side"><div class="side-in"><div class="brand"><a class="home-link" href="#" aria-label="ホームへ">{logo}</a>{FIND_HTML}</div>'
-            f'<aside><ol>{items}</ol>{FIND_NONE}<p class="sr" id="find-n" aria-live="polite"></p></aside></div>'
+            f'<div class="side" id="side"><div class="side-in"><div class="brand">{brand_row}{find_html}</div>'
+            f'<aside><ol>{items}</ol>{FIND_NONE}{SHELF_NONE}<p class="sr" id="find-n" aria-live="polite"></p></aside></div>'
             f'{pager_html("pc")}<button class="grip" type="button" aria-label="サイドバーを開く・閉じる（ドラッグでも動く）"></button></div>',
             '<button class="shade" type="button" aria-label="サイドバーを閉じる" tabindex="-1"></button><div class="frame" aria-hidden="true"></div>',
-            '<main><div class="view">', home_html(topics), *[topic_html(t) for t in topics],
+            '<main><div class="view">', home_html(topics, cross_insights), map_home_html(topics, cats, cross_insights),
+            *[insight_detail_html(ins, topic_titles, bundled=bundled) for ins in cross_insights],
+            *[topic_html(t, topic_cats.get(t["slug"]), topic_cross.get(t["slug"]), bundled=bundled) for t in topics],
             f'<section class="topic guide" id="guide">{guide_html(topics)}</section>',
             '<section class="docview" id="docview" aria-label="文書"><iframe title="文書"></iframe>'
             # 文書の待ちと失敗の札。文と押せるものはスクリプトが入れ替える
@@ -2198,7 +3587,7 @@ def render(topics: list[dict], root: Path, served: bool = False) -> str:
     # アプリとして入れる指定と、文書が開けなかったときに窓口へ様子を問い合わせる fetch と、サーバーに届かないときの
     # 代わりの画面を出す service worker は、窓口のときだけ許す
     csp = (f"default-src 'none'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src data:; "
-           f"frame-src 'self' file:; script-src {hashes}; form-action {'https://docs.google.com' if form else chr(39) + 'none' + chr(39)}"
+           f"frame-src 'self' file:; base-uri 'none'; script-src {hashes}; form-action {'https://docs.google.com' if form else chr(39) + 'none' + chr(39)}"
            + ("; manifest-src 'self'; connect-src 'self'; worker-src 'self'" if served else ""))
     # ホーム画面のアイコン。画面の高さの数え方を変える apple-mobile-web-app-* の指定とは別物で、見た目の大きさには触れない
     # （apple-mobile-web-app-capable などを足したら、ホーム画面から開いたとき下に帯が出た・2026-10-22）
