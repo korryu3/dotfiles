@@ -1,6 +1,10 @@
 #!/bin/bash
 set -u
 
+# sandboxの中のghはkeychainを読めないので、tokenを入れたhosts.ymlを
+# GH_CONFIG_DIR（settingsのenvで指定）に書いておく。
+# コマンドは書き換えない（updatedInputを返すと、auto modeの検査が判定を出せずに止まる）
+
 INPUT=$(cat)
 TOOL_NAME=$(printf '%s' "$INPUT" | jq -r '.tool_name // ""')
 
@@ -11,39 +15,33 @@ COMMAND=$(printf '%s' "$INPUT" | jq -r '.tool_input.command // ""')
 # gh が単語として現れる位置（行頭・空白・;&|(`の直後）を拾う。gh-pages や /path/gh は拾わない
 printf '%s' "$COMMAND" | grep -qE '(^|[[:space:];&|(`])gh([[:space:]]|$)' || exit 0
 
-GH_TOKEN=$(gh auth token 2>/dev/null) || {
-  echo "[inject-gh-token] gh auth token failed" >&2
+CONFIG_DIR="${GH_CONFIG_DIR:-}"
+[ -n "$CONFIG_DIR" ] || {
+  echo "[inject-gh-token] GH_CONFIG_DIR is not set" >&2
   exit 0
 }
 
+# 本来の設定（keychain）からtokenを読む。GH_CONFIG_DIRを外さないと、自分が書いたhosts.ymlを読んでしまう
+REAL_GH_CONFIG="${HOME}/.config/gh"
+GH_TOKEN=$(env -u GH_CONFIG_DIR gh auth token 2>/dev/null) || {
+  echo "[inject-gh-token] gh auth token failed" >&2
+  exit 0
+}
 [ -n "$GH_TOKEN" ] || exit 0
 
-# 呼び出しごとに別ファイルにし、並列実行や別セッションの後片付けと競合しないようにする
-TOKEN_DIR="${CLAUDE_GH_TOKEN_DIR:-/tmp}"
-TOOL_USE_ID=$(printf '%s' "$INPUT" | jq -r '.tool_use_id // ""' | tr -cd 'A-Za-z0-9_-')
-[ -n "$TOOL_USE_ID" ] || exit 0
-TMPFILE="${TOKEN_DIR}/.claude-gh-token-${TOOL_USE_ID}"
+GH_USER=$(sed -n 's/^ *user: *//p' "${REAL_GH_CONFIG}/hosts.yml" 2>/dev/null | head -1)
 
-# PostToolUseが走らなかった呼び出しの取り残しを掃除する
-find "$TOKEN_DIR" -maxdepth 1 -name '.claude-gh-token-*' -mmin +60 -delete 2>/dev/null
-
-(umask 077 && printf '%s' "$GH_TOKEN" > "$TMPFILE")
-
-# tokenはexportしないshell変数に置き、ghのshell関数経由でghのプロセスにだけ渡す。
-# 前置代入と違い、複合コマンド・ループ・コマンド置換の中のghにも届く
-# catはユーザーのshellでaliasされていることがあるので、commandで素のcatを呼ぶ
-PREFIX="__claude_gh_token=\"\$(command cat '${TMPFILE}')\"; gh() { GH_TOKEN=\"\$__claude_gh_token\" command gh \"\$@\"; };"
-
-# updatedInputは入力全体を置き換えるので、元のtool_inputにcommandだけを上書きする。
-# permissionDecisionは返さず、実行の可否は通常の判定に任せる
-printf '%s' "$INPUT" | jq \
-  --arg cmd "${PREFIX} ${COMMAND}" \
-  '{
-    "suppressOutput": true,
-    "hookSpecificOutput": {
-      "hookEventName": "PreToolUse",
-      "updatedInput": (.tool_input + {"command": $cmd})
-    }
-  }'
+(umask 077
+  mkdir -p "$CONFIG_DIR"
+  [ -f "${REAL_GH_CONFIG}/config.yml" ] && cp "${REAL_GH_CONFIG}/config.yml" "${CONFIG_DIR}/config.yml"
+  TMP="${CONFIG_DIR}/hosts.yml.$$"
+  {
+    echo "github.com:"
+    echo "    oauth_token: ${GH_TOKEN}"
+    [ -n "$GH_USER" ] && echo "    user: ${GH_USER}"
+    echo "    git_protocol: https"
+  } > "$TMP"
+  mv -f "$TMP" "${CONFIG_DIR}/hosts.yml"
+)
 
 exit 0

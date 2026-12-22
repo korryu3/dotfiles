@@ -1,6 +1,7 @@
 {
   "cleanupPeriodDays": 9999,
   "env": {
+    "GH_CONFIG_DIR": "/private/tmp/claude/gh-config",
     "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "1",
     "CLAUDE_AFK_TIMEOUT_MS": "86400000",
     "CLAUDE_CODE_SUBAGENT_MODEL": "opus",
