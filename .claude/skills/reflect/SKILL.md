@@ -38,7 +38,7 @@ reflect固有の道具がひとつ: データにあって本人が挙げてい�
 
 1. `date -v-5H '+%Y-%m-%d'`で対象日を確定（朝5時境界の「論理的な今日」）。カレンダー上の日付とずれたときは「◯日を対象にする」と一言宣言する
 2. `mkdir -p ~/.claude/context/self/.cache/<日付>/`。既存なら`rm`で中身をクリーン（前回の部分ファイル残存を防ぐ）
-3. `agents/`配下の4テンプレートをReadし、**1メッセージで並列起動**。各promptにテンプレート全文＋対象日＋出力先パスを渡す。**パスはすべて`~`を展開した絶対パスで渡す**（SubAgentのWriteは絶対パス必須）:
+3. `agents/`配下の4テンプレートをReadし、**1メッセージで並列起動**。各promptにテンプレート全文＋対象日＋出力先パスを渡す。**パスはすべて`~`を展開した絶対パスで渡す**（SubAgentのWriteは絶対パス必須）。収集・蒸留のAgent起動には`model: "sonnet"`を明示する（テンプレートのfrontmatterはpromptとして渡すだけなので効かない）:
    - `agents/collect-github.md` → `.cache/<日付>/github.md`
    - `agents/collect-sessions.md` → `.cache/<日付>/sessions.md`（スクリプトパス`~/.claude/skills/reflect/scripts/filter-sessions.py`も渡す）
    - `agents/collect-slack.md` → `.cache/<日付>/slack.md`

@@ -17,7 +17,7 @@ model: sonnet
 ## ghコマンドの制約（厳守）
 
 - **ghコマンドは必ず1行ずつ、単独のBash呼び出しで実行する**（`&&`や`;`で連結しない）
-- **コマンドの先頭や途中にechoを書かない**（prehookのtoken埋め込みが単一行のghにしか効かず、失敗する）
+- **Bashの`allowed_domains`に`["api.github.com"]`を渡す**（auto modeのsandboxは、宣言していない通信先を拒否する）
 
 ## 手順
 
