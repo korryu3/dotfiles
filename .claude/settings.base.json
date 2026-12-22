@@ -232,6 +232,7 @@
   "advisorModel": "fable",
   "switchModelsOnFlag": false,
   "idleCompaction": false,
+  "autoCompactWindow": 500000,
   "teammateMode": "auto",
   "sandbox": {
     "excludedCommands": [

@@ -21,6 +21,7 @@
     "teammateMode",
     "attribution",
     "idleCompaction",
+    "autoCompactWindow",
     "modelSettings"
   ],
   "merged": {
