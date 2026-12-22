@@ -247,6 +247,9 @@
   "modelSettings": {
     "claude-opus-5-5": {
       "autoCompactWindow": 500000
+    },
+    "claude-opus-5-6": {
+      "autoCompactWindow": 500000
     }
   }
 }
